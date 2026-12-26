@@ -116,5 +116,4 @@ fi
 v4l2-ctl -d "$video" --stream-mmap --stream-count="$frames" --stream-to="$out"
 
 bytes=$(stat -c %s "$out")
-actual=$(printf '%s\n' "$size" | tr x /)
 printf 'captured %s bytes to %s (mode %s, %s frames)\n' "$bytes" "$out" "$size" "$frames"
