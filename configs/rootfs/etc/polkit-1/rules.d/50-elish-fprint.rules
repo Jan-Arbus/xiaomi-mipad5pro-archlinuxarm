@@ -1,8 +1,8 @@
-// Allow the desktop user to manage fingerprint enrollment and verification
-// from local sessions and SSH (single-user tablet).
+// Allow sudo users to manage fingerprint enrollment and verification
+// from local sessions and SSH without hardcoding a username.
 polkit.addRule(function(action, subject) {
     if (action.id.indexOf("net.reactivated.fprint.device.") === 0 &&
-        subject.user == "elish") {
+        subject.isInGroup("sudo")) {
         return polkit.Result.YES;
     }
 });
