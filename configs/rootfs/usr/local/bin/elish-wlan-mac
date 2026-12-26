@@ -14,7 +14,7 @@
 # entirely until the next reboot (no Wi-Fi toggle in GNOME).
 # See bug.md B-033.
 set -u
-PATH=/usr/bin:/usr/local/bin
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
 log() { printf 'elish-wlan-mac: %s\n' "$*"; }

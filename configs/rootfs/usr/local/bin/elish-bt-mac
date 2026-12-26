@@ -18,7 +18,7 @@
 # See bug.md B-047.
 
 set -u
-PATH=/usr/bin:/usr/local/bin
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
 WAIT=${BT_WAIT_SECONDS:-60}

@@ -14,7 +14,7 @@
 # See bug.md B-050.
 
 set -u
-PATH=/usr/bin:/usr/local/bin:/usr/bin
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
 # A peripheral that is merely asleep answers neither discovery nor paging, and a

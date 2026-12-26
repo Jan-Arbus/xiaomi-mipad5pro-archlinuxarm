@@ -12,7 +12,7 @@
 # See bug.md B-033 (Wi-Fi) and B-047 (Bluetooth).
 
 set -u
-PATH=/usr/bin:/usr/local/bin
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
 domain=${1:-}
