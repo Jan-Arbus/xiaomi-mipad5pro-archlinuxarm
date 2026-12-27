@@ -29,7 +29,7 @@ done
 
 cur=$(cat /sys/class/net/wlp1s0/address 2>/dev/null)
 case "$cur" in
-	00:00:00:00:00:00|"")
+	00:00:00:00:00:00|00:03:7f:*|"")
 		MAC=$(/usr/local/bin/elish-mac-address wlan 2>/dev/null)
 		[ -n "${MAC}" ] || { log "cannot derive a MAC address"; exit 1; }
 		ip link set dev wlp1s0 address "$MAC" || exit 1
