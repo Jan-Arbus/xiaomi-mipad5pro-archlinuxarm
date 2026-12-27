@@ -302,7 +302,7 @@ def serve(cpu):
         return GLib.SOURCE_REMOVE
 
     for sig in (signal.SIGTERM, signal.SIGINT):
-        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, sig, stop)
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, stop)
     owners = [Gio.bus_own_name(Gio.BusType.SYSTEM, name, Gio.BusNameOwnerFlags.DO_NOT_QUEUE,
                               bus_acquired, name_acquired, name_lost) for name, _ in ENDPOINTS]
     try:
