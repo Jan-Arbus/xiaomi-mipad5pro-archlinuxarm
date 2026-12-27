@@ -19,32 +19,35 @@ export PATH
 
 log() { printf 'elish-wlan-mac: %s\n' "$*"; }
 
+MAC=$(/usr/local/bin/elish-mac-address wlan 2>/dev/null)
+[ -n "${MAC}" ] || { log "cannot derive a MAC address"; exit 1; }
+
+# 动态写入 /run（内存目录，不硬编码进磁盘）
+mkdir -p /run/NetworkManager/conf.d
+nm_conf="/run/NetworkManager/conf.d/50-elish-wlan-mac.conf"
+new_conf=$(printf '[connection]\nwifi.cloned-mac-address=%s\n' "$MAC")
+if [ ! -f "$nm_conf" ] || [ "$(cat "$nm_conf" 2>/dev/null)" != "$new_conf" ]; then
+        printf '%s\n' "$new_conf" > "$nm_conf"
+        if systemctl is-active --quiet NetworkManager.service 2>/dev/null; then
+                nmcli general reload conf >/dev/null 2>&1 || true
+        fi
+fi
+
 i=0
 while [ "$i" -lt 300 ] && [ ! -e /sys/class/net/wlp1s0 ]; do
-	i=$((i + 1))
-	[ $((i % 25)) -eq 0 ] && log "waiting for wlp1s0 (${i}/300)"
-	sleep 0.2
+        i=$((i + 1))
+        sleep 0.2
 done
 [ -e /sys/class/net/wlp1s0 ] || { log "wlp1s0 never appeared"; exit 1; }
 
 cur=$(cat /sys/class/net/wlp1s0/address 2>/dev/null)
 case "$cur" in
-	00:00:00:00:00:00|00:03:7f:*|"")
-		MAC=$(/usr/local/bin/elish-mac-address wlan 2>/dev/null)
-		[ -n "${MAC}" ] || { log "cannot derive a MAC address"; exit 1; }
-		ip link set dev wlp1s0 address "$MAC" || exit 1
-		ip link set dev wlp1s0 up || exit 1
-		log "set $MAC"
-		# NetworkManager may already have marked the device unavailable while it
-		# carried the zero address; nudge it so the radio is picked up now.
-		if command -v nmcli >/dev/null 2>&1; then
-			for c in wlp1s0; do
-				nmcli device set "$c" managed yes >/dev/null 2>&1 || true
-				nmcli device reapply "$c" >/dev/null 2>&1 || true
-			done
-		fi
-		;;
-	*)
-		log "already has $cur"
-		;;
+        00:00:00:00:00:00|00:03:7f:*|"")
+                ip link set dev wlp1s0 address "$MAC" || exit 1
+                ip link set dev wlp1s0 up || exit 1
+                log "set $MAC"
+                ;;
+        *)
+                log "interface currently has $cur (NM cloned-mac-address set to $MAC)"
+                ;;
 esac
