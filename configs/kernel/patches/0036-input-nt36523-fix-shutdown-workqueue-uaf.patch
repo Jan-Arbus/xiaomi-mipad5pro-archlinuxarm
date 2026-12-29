@@ -1,0 +1,93 @@
+From: elish <elish@localhost>
+Subject: [PATCH] input: touchscreen: nt36523: avoid event_wq UAF on shutdown
+
+During reboot or poweroff, device_shutdown() invokes nvt_ts_shutdown()
+before the DRM panel follower callback runs during msm_kms_shutdown().
+nvt_ts_shutdown() called destroy_workqueue(ts->event_wq) without
+clearing ts->event_wq or gating panel_prepared()/panel_unpreparing(),
+so panel_unpreparing() later passed the freed workqueue pointer to
+flush_workqueue() and panicked PID 1 inside flush_workqueue_prep_pwqs().
+
+Track shutdown state with shutting_down (WRITE_ONCE/READ_ONCE) and
+detach ts->event_wq atomically via xchg() before destroying it. Skip
+panel_prepared() work queuing and panel_unpreparing() flushing/suspend
+once shutting_down is set.
+
+---
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.c
+@@ -1598,11 +1598,16 @@
+ 
+ static void nvt_ts_shutdown(struct spi_device *client)
+ {
++	struct workqueue_struct *event_wq;
++
+ 	NVT_LOG("Shutdown driver...\n");
+ 
++	WRITE_ONCE(ts->shutting_down, true);
+ 	nvt_irq_enable(false);
+ 
+-	destroy_workqueue(ts->event_wq);
++	event_wq = xchg(&ts->event_wq, NULL);
++	if (event_wq)
++		destroy_workqueue(event_wq);
+ 
+ #if NVT_TOUCH_ESD_PROTECT
+ 	if (nvt_esd_check_wq) {
+@@ -1820,17 +1825,21 @@
+ static int panel_prepared(struct drm_panel_follower *follower)
+ {
+ 	struct nvt_ts_data *ts = container_of(follower, struct nvt_ts_data, panel_follower);
++	struct workqueue_struct *event_wq;
++
++	if (READ_ONCE(ts->shutting_down))
++		return 0;
+ 
+ 	ts->panel_on = true;
+ 
+ 	NVT_LOG("panel prepared\n");
+ 
+-	if (!ts->event_wq) {
++	event_wq = READ_ONCE(ts->event_wq);
++	if (!event_wq)
+ 		return 0;
+-	}
+ 
+-	flush_workqueue(ts->event_wq);
+-	queue_work(ts->event_wq, &ts->resume_work);
++	flush_workqueue(event_wq);
++	queue_work(event_wq, &ts->resume_work);
+ 
+ 	return 0;
+ }
+@@ -1838,13 +1847,18 @@
+ static int panel_unpreparing(struct drm_panel_follower *follower)
+ {
+ 	struct nvt_ts_data *ts = container_of(follower, struct nvt_ts_data, panel_follower);
++	struct workqueue_struct *event_wq;
+ 
+ 	ts->panel_on = false;
+ 
+ 	NVT_LOG("panel unpreparing\n");
+ 
+-	if (ts->event_wq)
+-		flush_workqueue(ts->event_wq);
++	if (READ_ONCE(ts->shutting_down))
++		return 0;
++
++	event_wq = READ_ONCE(ts->event_wq);
++	if (event_wq)
++		flush_workqueue(event_wq);
+ 	return nvt_ts_suspend(&ts->client->dev);
+ }
+ 
+--- a/drivers/input/touchscreen/nt36523/nt36xxx.h
++++ b/drivers/input/touchscreen/nt36523/nt36xxx.h
+@@ -137,6 +137,7 @@
+ 	int8_t phys[32];
+ 	struct drm_panel_follower panel_follower;
+ 	bool panel_on;
++	bool shutting_down;
+ 	uint32_t config_array_size;
+ 	struct nvt_config_info *config_array;
+ 	const struct nvt_ts_desc *desc;

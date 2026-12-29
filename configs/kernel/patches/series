@@ -32,3 +32,5 @@
 0032-elish-camera-cn3927e-vcm-and-eeprom.patch
 0033-drm-panel-nt36523-add-elish-60hz-mode.patch
 0034-power-sc8551-cp-manager-idle-offline-polling.patch
+0035-power-sc8551-cp-manager-add-shutdown-hook.patch
+0036-input-nt36523-fix-shutdown-workqueue-uaf.patch

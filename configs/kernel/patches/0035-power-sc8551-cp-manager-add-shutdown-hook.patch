@@ -1,0 +1,69 @@
+From: elish <elish@localhost>
+Subject: [PATCH] power: supply: sc8551_cp_manager: add shutdown hook
+
+sc8551_cpm_driver previously implemented .remove and PM sleep ops but no
+.shutdown callback. During reboot or poweroff the kernel invokes .shutdown
+without removing the platform device, leaving the power_supply notifier,
+delayed regulation/keepalive work, and any active SC8551 charge-pump or
+PPS session running while underlying I2C/TCPM/charger devices tear down.
+
+Factor the shared teardown sequence into sc8551_cpm_quiesce(), clear
+psy_nb.notifier_call after unregistering, use WRITE_ONCE() for auto_mode,
+and call sc8551_cpm_quiesce() from both sc8551_cpm_remove() and a new
+sc8551_cpm_shutdown() wired into sc8551_cpm_driver.
+
+---
+--- a/drivers/power/supply/sc8551_cp_manager.c
++++ b/drivers/power/supply/sc8551_cp_manager.c
+@@ -1690,22 +1690,38 @@
+ 	return 0;
+ }
+ 
+-static void sc8551_cpm_remove(struct platform_device *pdev)
++static void sc8551_cpm_quiesce(struct sc8551_cpm *cpm)
+ {
+-	struct sc8551_cpm *cpm = platform_get_drvdata(pdev);
+-
+ 	WRITE_ONCE(cpm->suspended, true);
+-	cpm->auto_mode = false;
+-	if (cpm->psy_nb.notifier_call)
++	WRITE_ONCE(cpm->auto_mode, false);
++	if (cpm->psy_nb.notifier_call) {
+ 		power_supply_unreg_notifier(&cpm->psy_nb);
++		cpm->psy_nb.notifier_call = NULL;
++	}
+ 	cancel_delayed_work_sync(&cpm->reg_work);
+ 	sc8551_cpm_keepalive_stop(cpm);
+ 	mutex_lock(&cpm->lock);
+ 	sc8551_cpm_fallback_smb5(cpm, TCPM_PSY_FIXED_ONLINE, QCOM_SMB5_ICL);
+ 	mutex_unlock(&cpm->lock);
++}
++
++static void sc8551_cpm_remove(struct platform_device *pdev)
++{
++	struct sc8551_cpm *cpm = platform_get_drvdata(pdev);
++
++	sc8551_cpm_quiesce(cpm);
+ 	debugfs_remove_recursive(cpm->dbgfs);
+ }
+ 
++static void sc8551_cpm_shutdown(struct platform_device *pdev)
++{
++	struct sc8551_cpm *cpm = platform_get_drvdata(pdev);
++
++	if (!cpm)
++		return;
++	sc8551_cpm_quiesce(cpm);
++}
++
+ static int sc8551_cpm_suspend(struct device *dev)
+ {
+ 	struct sc8551_cpm *cpm = dev_get_drvdata(dev);
+@@ -1755,6 +1771,7 @@
+ 	},
+ 	.probe = sc8551_cpm_probe,
+ 	.remove = sc8551_cpm_remove,
++	.shutdown = sc8551_cpm_shutdown,
+ };
+ module_platform_driver(sc8551_cpm_driver);
+ 
