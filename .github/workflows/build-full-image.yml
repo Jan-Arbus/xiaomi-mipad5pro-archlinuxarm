@@ -54,10 +54,20 @@ on:
         default: "8589934592"
         type: string
       reuse_boot_run_id:
-        description: "optional: reuse the boot-stage artifact of an earlier build-full-image run at the same commit (also set its output_date)"
+        description: "optional: reuse the boot-stage artifact of an earlier build-full-image run when boot inputs still match (verified via boot-stage.inputs, u-boot.inputs, and kernel/elish-patchset)"
         required: false
         default: ""
         type: string
+      reuse_boot_date:
+        description: "optional: YYYYMMDD of the reused elish-boot-stage-<date> artifact when different from output_date; empty = same as output_date"
+        required: false
+        default: ""
+        type: string
+      split_for_release:
+        description: "optional: split any deliverable >= 2 GiB into 1500M parts for GitHub Releases (uploads elish-release-parts-<date>)"
+        required: false
+        default: false
+        type: boolean
   push:
     tags:
       - "v*"
@@ -258,8 +268,9 @@ jobs:
       - name: Record the patch set in the job summary
         run: |
           set -euo pipefail
-          # Bind cross-run reuse to the checkout, including kernel config and packaging.
+          # Bind cross-run reuse to the boot-stage input digest (keep HEAD commit for legacy traceability).
           git rev-parse HEAD > "output/$OUTPUT_DATE/boot-stage.commit"
+          bash scripts/lib/boot-stage-inputs.sh --write "output/$OUTPUT_DATE/boot-stage.inputs"
           shopt -s nullglob
           trees=("$GITHUB_WORKSPACE"/.build/kbuild/src/linux-*)
           [ "${#trees[@]}" -eq 1 ] \
@@ -268,6 +279,7 @@ jobs:
           {
             echo "### source and kernel patches ($(git rev-parse --short HEAD))"
             echo '~~~'
+            sed -n '1,2p' "output/$OUTPUT_DATE/boot-stage.inputs"
             sha256sum configs/kernel/patches/*.patch
             echo '~~~'
           } >> "$GITHUB_STEP_SUMMARY"
@@ -332,6 +344,7 @@ jobs:
           INPUT_OUTPUT_DATE: ${{ inputs.output_date }}
           INPUT_F2FS_SIZE: ${{ inputs.f2fs_size }}
           INPUT_REUSE_RUN_ID: ${{ inputs.reuse_boot_run_id }}
+          INPUT_REUSE_BOOT_DATE: ${{ inputs.reuse_boot_date }}
         run: |
           set -euo pipefail
           date_value="${UPSTREAM_OUTPUT_DATE:-}"
@@ -351,10 +364,20 @@ jobs:
             echo "reuse_boot_run_id must be a numeric run id, got: $INPUT_REUSE_RUN_ID" >&2
             exit 1
           fi
+          if [ -n "$INPUT_REUSE_BOOT_DATE" ] && [ -z "$INPUT_REUSE_RUN_ID" ]; then
+            echo "reuse_boot_date requires reuse_boot_run_id to be set" >&2
+            exit 1
+          fi
+          if [ -n "$INPUT_REUSE_BOOT_DATE" ] && ! printf '%s' "$INPUT_REUSE_BOOT_DATE" | grep -Eq '^[0-9]{8}$'; then
+            echo "reuse_boot_date must be YYYYMMDD, got: $INPUT_REUSE_BOOT_DATE" >&2
+            exit 1
+          fi
+          reuse_boot_date="${INPUT_REUSE_BOOT_DATE:-$date_value}"
           printf 'OUTPUT_DATE=%s\n' "$date_value" >> "$GITHUB_ENV"
           printf 'F2FS_SIZE=%s\n' "$size_value" >> "$GITHUB_ENV"
           printf 'REUSE_BOOT_RUN_ID=%s\n' "$INPUT_REUSE_RUN_ID" >> "$GITHUB_ENV"
-          echo "output_date=$date_value f2fs_size=$size_value ($((size_value / 1073741824)) GiB) reuse_boot_run_id=${INPUT_REUSE_RUN_ID:-none}"
+          printf 'REUSE_BOOT_DATE=%s\n' "$reuse_boot_date" >> "$GITHUB_ENV"
+          echo "output_date=$date_value f2fs_size=$size_value ($((size_value / 1073741824)) GiB) reuse_boot_run_id=${INPUT_REUSE_RUN_ID:-none} reuse_boot_date=${reuse_boot_date}"
 
       - name: Free disk space
         run: |
@@ -404,7 +427,7 @@ jobs:
         if: ${{ inputs.reuse_boot_run_id != '' }}
         uses: actions/download-artifact@v8
         with:
-          name: elish-boot-stage-${{ env.OUTPUT_DATE }}
+          name: elish-boot-stage-${{ env.REUSE_BOOT_DATE }}
           path: output/${{ env.OUTPUT_DATE }}
           run-id: ${{ inputs.reuse_boot_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -412,9 +435,11 @@ jobs:
       - name: Check the downloaded boot artifacts
         run: |
           set -euo pipefail
-          [ "$(cat "output/$OUTPUT_DATE/boot-stage.commit")" = "$(git rev-parse HEAD)" ] || {
-            echo 'boot stage is not from this checkout; rebuild without reuse_boot_run_id' >&2; exit 1;
-          }
+          bash scripts/lib/boot-stage-inputs.sh --verify "output/$OUTPUT_DATE/boot-stage.inputs" \
+            --commit-file "output/$OUTPUT_DATE/boot-stage.commit"
+          boot_stage_commit="$(cat "output/$OUTPUT_DATE/boot-stage.commit" 2>/dev/null || echo unknown)"
+          boot_stage_inputs="$(sed -n 's/^inputs_sha256=//p' "output/$OUTPUT_DATE/boot-stage.inputs" 2>/dev/null || echo legacy-pre-e1)"
+          echo "boot-stage.commit=$boot_stage_commit boot-stage.inputs=${boot_stage_inputs:-legacy-pre-e1}"
           find "output/$OUTPUT_DATE" -maxdepth 3 -not -path "*/kernel/headers/*" -ls
           for f in "output/$OUTPUT_DATE/boot/u-boot.img" \
                    "output/$OUTPUT_DATE/kernel/Image" \
@@ -693,7 +718,8 @@ jobs:
             echo
             echo "- build commit: \`$(git rev-parse --short HEAD)\`"
             if [ -n "${REUSE_BOOT_RUN_ID:-}" ]; then
-              echo "- note: boot artifacts were reused from run \`${REUSE_BOOT_RUN_ID}\` (same checkout, patch set and U-Boot inputs)"
+              boot_commit="$(cat "$out/boot-stage.commit" 2>/dev/null || echo unknown)"
+              echo "- note: boot artifacts were reused from run \`${REUSE_BOOT_RUN_ID}\` (artifact date \`${REUSE_BOOT_DATE:-$OUTPUT_DATE}\`, commit \`${boot_commit}\`; verified boot-stage.inputs, patch set and U-Boot inputs)"
             fi
             echo
             echo "| file | size (bytes) | SHA256 (first 16) |"
@@ -757,3 +783,45 @@ jobs:
             output/${{ env.OUTPUT_DATE }}/MANIFEST.rootfs
             output/${{ env.OUTPUT_DATE }}/SHA256SUMS
             output/${{ env.OUTPUT_DATE }}/SHA256SUMS.release
+
+      - name: Prepare GitHub Release split parts (>= 2 GiB)
+        if: ${{ inputs.split_for_release }}
+        run: |
+          set -euo pipefail
+          parts_dir="$RUNNER_TEMP/release-parts"
+          rm -rf "$parts_dir"
+          bash scripts/split-release-assets.sh --split \
+            --in-dir "output/$OUTPUT_DATE" \
+            --out-dir "$parts_dir" \
+            --chunk-size 1500M \
+            --file "gnome-rootfs/linux-rootfs-f2fs.img.zst" \
+            --file "gnome-rootfs/ArchLinux-aarch64-elish-gnome-rootfs.tar.zst"
+          if [ -f "$parts_dir/SHA256SUMS.parts" ]; then
+            printf 'HAS_RELEASE_PARTS=true\n' >> "$GITHUB_ENV"
+            {
+              echo
+              echo "### GitHub Release split parts (\`elish-release-parts-${OUTPUT_DATE}\`)"
+              echo
+              echo "Files >= 2 GiB were split into 1500M parts for GitHub Release upload."
+              echo "To verify and reassemble:"
+              echo '```sh'
+              echo "sha256sum -c SHA256SUMS.parts"
+              echo "bash scripts/split-release-assets.sh --join --parts-dir <parts-dir> --out-dir <out-dir>"
+              echo "# or manually: cat <file>.part* > <file> && sha256sum -c SHA256SUMS.full"
+              echo "zstd -d linux-rootfs-f2fs.img.zst && sha256sum -c linux-rootfs-f2fs.img.sha256"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf 'HAS_RELEASE_PARTS=false\n' >> "$GITHUB_ENV"
+            echo "No deliverable met the 2 GiB split threshold; skipping elish-release-parts upload."
+          fi
+
+      - name: Upload GitHub Release split parts
+        if: ${{ inputs.split_for_release && env.HAS_RELEASE_PARTS == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: elish-release-parts-${{ env.OUTPUT_DATE }}
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+          path: ${{ runner.temp }}/release-parts/

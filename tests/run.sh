@@ -402,8 +402,12 @@ PY
         rc=1
     fi
 
-    # Audit #2: every source archive compiled into the shipped rootfs is pinned.
-    local pkgbuild skips=0
+    # Audit #2 / B-227: every local PKGBUILD is SHA-pinned (no SKIP) and
+    # build-local-pkgs.sh + local PKGBUILDs never fetch volatile git-host
+    # auto-generated archives (which drift across CDN/server upgrades).
+    # linux-elish/PKGBUILD keeps a sha512-pinned _v4l2lb_url only for
+    # standalone on-device makepkg outside build-local-pkgs.sh.
+    local pkgbuild skips=0 dyn_urls="" dyn_hits=""
     if grep -q '^depends=.*python.*python-gobject' "$REPO/packages/local/libssc/PKGBUILD"; then
         printf '  ok  libssc declares python and python-gobject for its packaged Python server/tests (B-215)\n'
     else
@@ -411,19 +415,29 @@ PY
         rc=1
     fi
 
-    for pkgbuild in "$REPO"/packages/local/libssc/PKGBUILD "$REPO"/packages/local/iio-sensor-proxy/PKGBUILD; do
-        if [ ! -f "$pkgbuild" ]; then
-            printf '  FAIL missing %s\n' "${pkgbuild#$REPO/}"
-            rc=1
-            continue
-        fi
-        if grep -q "'SKIP'\|\"SKIP\"" "$pkgbuild"; then
+    for pkgbuild in "$REPO"/packages/local/*/PKGBUILD; do
+        if grep -qE "'SKIP'|\"SKIP\"" "$pkgbuild"; then
             printf '  FAIL %s still has an unpinned SKIP checksum\n' "${pkgbuild#$REPO/}"
             skips=$((skips + 1))
             rc=1
         fi
     done
-    [ "$skips" -eq 0 ] && printf '  ok  libssc / iio-sensor-proxy sources are SHA-pinned (no SKIP)\n'
+    [ "$skips" -eq 0 ] && printf '  ok  all packages/local/*/PKGBUILD sources are SHA-pinned (no SKIP)\n'
+
+    local dyn_re='/-/archive/|github\.com/.*/archive/|codeberg\.org/.*/archive/'
+    dyn_hits=$(grep -nE "$dyn_re" "$REPO/scripts/build-local-pkgs.sh" || true)
+    [ -n "$dyn_hits" ] && dyn_urls="scripts/build-local-pkgs.sh:$dyn_hits"$'\n'
+    for pkgbuild in "$REPO"/packages/local/*/PKGBUILD; do
+        [ "$pkgbuild" = "$REPO/packages/local/linux-elish/PKGBUILD" ] && continue
+        dyn_hits=$(grep -nE "$dyn_re" "$pkgbuild" || true)
+        [ -n "$dyn_hits" ] && dyn_urls="${dyn_urls}${pkgbuild#$REPO/}:$dyn_hits"$'\n'
+    done
+    if [ -z "$dyn_urls" ]; then
+        printf '  ok  build-local-pkgs.sh and local PKGBUILDs use no dynamic git archive URLs (B-227)\n'
+    else
+        printf '  FAIL dynamic git archive URLs found (B-227):\n%s' "$dyn_urls"
+        rc=1
+    fi
 
     # Bilingual README: English is the default entry point, Chinese is the mirror,
     # and README.md must stay a relative symlink so the two never drift apart.
@@ -508,7 +522,7 @@ PY
                   check-kernel-patches.sh check-local-pkgs-cache.sh \
                   check-kernel-headers.sh chroot-dev.sh make-aarch64-chroot.sh verify-boot-payload.sh \
                   check-kernel-config.sh check-kernel-quality.sh check-package-quality.sh \
-                  publish-pacman-repo.sh; do
+                  publish-pacman-repo.sh split-release-assets.sh; do
         if [ ! -f "$REPO/scripts/$helper" ]; then
             printf '  FAIL scripts/%s is missing\n' "$helper"
             rc=1
@@ -529,11 +543,14 @@ PY
     # step count stable.
     local provenance
     for provenance in test-kernel-patch-gate.sh test-local-pkgs-cache.sh \
+                      test-fetch-git-archive.sh test-boot-stage-inputs.sh \
+                      test-elf-arch-gate.sh \
                       test-kernel-headers.sh test-external-module.sh test-build-parity.sh \
                       test-manifest-provenance.sh test-release-preflight.sh \
                       test-pacman-repo.sh test-charge-control.sh test-gps-airoha.sh \
                       test-speaker-dsp.sh test-display-color.sh test-camera-stack.sh \
-                      test-update-script.sh; do
+                      test-glycin-jxl-guard.sh test-f2fs-loop-guard.sh test-update-script.sh \
+                      test-split-release-assets.sh; do
         if bash "$REPO/tests/$provenance"; then
             printf '  ok  %s\n' "$provenance"
         else
