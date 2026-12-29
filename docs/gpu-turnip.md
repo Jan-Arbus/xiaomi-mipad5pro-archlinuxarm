@@ -13,13 +13,19 @@ while `mesa` (GL/EGL/GBM) stays installed.
 
 - Commit: `42859b98440e52b55bc8e48e1d68b70a21e33fd0` (Mesa main, 2026-12-14)
   with `VERSION` = `27.0.0-devel`.
-- Archive: `https://gitlab.freedesktop.org/mesa/mesa/-/archive/42859b98440e52b55bc8e48e1d68b70a21e33fd0/mesa-42859b98440e52b55bc8e48e1d68b70a21e33fd0.tar.gz`
-  (HTTP 200 checked when the pin was added).
-- `sha256sums=('SKIP')`: integrity rests on the commit id, not a checksum.
+- Archive: generated deterministically by `fetch_git_archive` in
+  `scripts/build-local-pkgs.sh` from
+  `https://gitlab.freedesktop.org/mesa/mesa.git` at commit
+  `42859b98440e52b55bc8e48e1d68b70a21e33fd0` as
+  `mesa-42859b98440e52b55bc8e48e1d68b70a21e33fd0.tar` (replaces the volatile
+  GitLab `/-/archive/` `.tar.gz` URL, B-227).
+- `sha256sums=('1a40a702806a7f849f17c346bdfd24a64d5efbce10e9e45d8b0a7244b1fd7b94')`:
+  pins the deterministic `git archive --format=tar` output instead of `'SKIP'`.
 
 To move to a newer snapshot, update `_commit` and `pkgver` in the PKGBUILD,
-then confirm the archive URL and rerun the build. `pkgver` cannot contain a
-hyphen, which is why `27.0.0-devel` is written `27.0.0devel.<shortsha>`.
+fetch the new deterministic tarball via `build-local-pkgs.sh`, update
+`sha256sums`, and rerun the build. `pkgver` cannot contain a hyphen, which is
+why `27.0.0-devel` is written `27.0.0devel.<shortsha>`.
 
 ## 2. Build on the host
 

@@ -351,6 +351,7 @@ PYEOF
     echo " 更新完成！(Update complete.)"
     echo " 请重启设备以使新内核、v4l2loopback、60Hz 触控同步与服务生效："
     echo "   sudo reboot"
+    echo " （若仅更新音频/摄像头桥接等用户态组件并暂缓重启，可执行：systemctl --user restart wireplumber elish-camera-bridge）"
     echo "=================================================================="
 }
 

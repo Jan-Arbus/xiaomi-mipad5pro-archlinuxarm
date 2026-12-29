@@ -2604,6 +2604,341 @@ workaround had been verified on 7.3.8-17 the same day.
   (101/101), `tests/run.sh` (9 step(s), 0 failed), and
   `scripts/audit-hygiene.sh` (0 failures).
 
+### B-226 — `elish-camera-bridge` fails to switch cameras on overlapping open and never retries after transient GStreamer error (2026-12-28)
+
+- **Status:** Device verified 2026-12-29 (CSOT, `linux-elish 7.3.8-27`, `elish-camera-bridge 1.0.0-4`).
+- Symptom (GitHub Issue #1, elish CSOT, `linux-elish 7.3.8-27`,
+  `elish-camera-bridge 1.0.0-3`, Chrome 159): `/dev/video20` (front, `ov8856`)
+  and `/dev/video21` (rear, `ov13b10`) stream individually, but switching
+  cameras in Chrome — or opening `/dev/video21` (`gst-launch-1.0 v4l2src`)
+  while `/dev/video20` is still open and closing `/dev/video20` 0.4 s later —
+  causes rear capture to stall with 0 frames until timeout.
+- Root cause:
+  1. SM8250 cannot stream both sensors concurrently on the shared
+     `msm_csiphy4 -> msm_csid0` path; `elish-camera-bridge 1.0.0-3` launched
+     the second slot's pipeline unconditionally while the first slot was still
+     active, failing with `Device or resource busy` (`EBUSY`).
+  2. The GStreamer `ERROR` handler stopped the rear pipeline
+     (`slot.pipeline = None`) without scheduling a retry.
+  3. After front closed and stopped after `STOP_GRACE_MS` (1500 ms),
+     `/dev/video21` remained open (no new `IN_OPEN` event) and
+     `_safety_poll_cb()` only checked `slot.pipeline is not None`, so the rear
+     slot was never re-evaluated or restarted.
+- Fix (`elish-camera-bridge 1.0.0-4`, `packages/local/elish-camera-bridge/`):
+  1. **Serialized hardware ownership**: `_evaluate_slot()` / `_attempt_start()`
+     / `_start_stream()` never launch a second pipeline while another slot owns
+     an active pipeline with external openers > 0; the requesting slot stays
+     marked `waiting = True` until hardware is released.
+  2. **Fast handoff**: when an active slot has 0 external openers (either
+     entering close while another slot already has openers > 0, or sitting in
+     `STOP_GRACE_MS` when another slot opens), it is stopped immediately
+     instead of waiting 1500 ms, giving PipeWire/libcamera the normal
+     `START_DEBOUNCE_MS` (150 ms) settle window before starting the next slot.
+  3. **Wake on release**: `_stop_stream()` calls `_wake_waiting_slots()` so any
+     waiting slot with external openers > 0 is scheduled immediately without
+     requiring a new `IN_OPEN` event; `_on_inotify()` also handles
+     `IN_Q_OVERFLOW` and `run()` evaluates open slots once at startup.
+  4. **Bounded retry/backoff**: transient startup or runtime failures
+     (missing PipeWire node, `parse_launch` error, `StateChangeReturn.FAILURE`,
+     bus `ERROR`/`EOS` such as an external native app briefly holding
+     libcamera/CSIPHY) schedule exponential backoff (`RETRY_BASE_MS = 500` ms,
+     capped at `RETRY_MAX_MS = 8000` ms via `compute_retry_delay_ms()`).
+     Backoff resets when frames flow (`_on_new_sample`), when external openers
+     drop to 0, or when another slot cleanly releases hardware; `_safety_poll_cb()`
+     also monitors waiting/retrying slots while remaining idle (zero `/proc`
+     scans) when no slot is active or waiting.
+  5. **Expanded offline self-tests**: `--self-test` deterministically exercises
+     the state machine with a virtual-clock `_FakeGLib` and `_FakeGst` covering
+     the exact overlapping-open repro, `STOP_GRACE_MS` fast handoff, sync
+     `FAILURE` / async `ERROR` / `EOS` / missing-node / dual-blocked retry
+     backoff and resets, same-camera grace reopen, display rotation, idle
+     power-off, and clean `shutdown()`.
+- Verification (host, 2026-12-28): `python3 packages/local/elish-camera-bridge/elish-camera-bridge --self-test`,
+  `bash tests/test-camera-stack.sh`, `bash tests/run.sh`, and
+  `bash scripts/audit-hygiene.sh`.
+- Verification (device CSOT, 2026-12-29, `linux-elish 7.3.8-27`, built and
+  installed on-device as `elish-camera-bridge 1.0.0-4`):
+  - Baseline repro on `1.0.0-3` matched Issue #1: `EXIT=124`, `elapsed=10.81s`,
+    `Pipeline failed to enter PLAYING for rear`, `Stopping rear bridge after 0.1s (0 frames)`,
+    `Stopping front bridge after 2.3s (61 frames)`.
+  - Upgraded to `1.0.0-4` (`sha256 d4240900…`, `0:0 755`, `--self-test` passed
+    on `aarch64`, user service restarted PID `1370 -> 18529`).
+  - `w-yuning` exact overlapping-open repro (3 consecutive runs): `EXIT=0`
+    (`2.67s`, `2.81s`, `2.82s`).
+  - Reverse overlapping-open (`/dev/video21` open → `/dev/video20` 30 frames →
+    close `/dev/video21`): `EXIT=0` (`2.75s`).
+  - Fast handoff during `STOP_GRACE_MS` (15 frames front → 0.1 s → 30 frames
+    rear): `EXIT=0` (`1.61s`).
+  - Idle power-off: journal confirmed both bridges stopped cleanly; regulator
+    summary confirmed `vreg_l4p` (`20-000c-vdd`), `vreg_l5p` (`23-0010-avdd`),
+    and `vreg_l7p` (`20-0010-avdd`) all returned to `enable_count=0` with no
+    non-WirePlumber device openers. (Initial 3 s check saw `vreg_l4p=1` during
+    delayed WirePlumber/regulator close.)
+  - Pending: CI publication to `[elish]` and reporter retest on Chrome 159.
+
+### B-227 — volatile git-host archive downloads cause `sha256sum` drift and unpinned `SKIP` entries (2026-12-29)
+
+- **Status:** Host verified.
+- Symptom: Issue #2 footnote reported a `sha256sums` mismatch on
+  `pipewire-1.6.12.tar.gz` fetched from `gitlab.freedesktop.org/-/archive/`
+  during CI builds (the same failure class that previously moved
+  `iio-sensor-proxy` and `wireplumber` to `fetch_git_archive`). In addition,
+  `mesa-turnip-git` (GitLab commit archive) and `libgtop`'s local patch used
+  `'SKIP'`.
+- Root cause: auto-generated tarballs from GitLab (`/-/archive/`), GitHub
+  (`/archive/`), and Codeberg (`/archive/`) re-compress dynamically on CDN or
+  server changes, so pinned `sha256sums` can drift even when git content is
+  unchanged. The prior `fetch_git_archive()` helper also used
+  `git clone --branch "$tag"`, which only accepted tags/branches and not raw
+  40-hex commit SHAs, wrote directly to the target path (risking partial cache
+  files on error), and peeled `HEAD` rather than explicitly checking
+  `FETCH_HEAD^{commit}`.
+- Fix (source-fetch hardening only; `pkgrel` unchanged on all 8 PKGBUILDs):
+  1. Upgraded `fetch_git_archive()` in `scripts/build-local-pkgs.sh` to run in
+     a subshell with `EXIT`/`INT`/`TERM` cleanup removing both `$tmp` and
+     `"$tarball.part"`, initialize an empty repo (`git init -q`), add `origin`,
+     perform `git fetch --quiet --depth 1 origin "$ref"` with 3 attempts and a
+     non-shallow fallback if shallow fetch is refused, verify
+     `FETCH_HEAD^{commit}` equals `$want_commit`, and atomically rename the
+     deterministic `git archive --format=tar --prefix="$prefix" "$got_commit"`
+     output into place.
+  2. Migrated all 7 remaining git-hosted packages in
+     `scripts/build-local-pkgs.sh` and their `PKGBUILD`s to deterministic
+     `.tar` archives pinned by commit SHA and exact `sha256sum`:
+     - `pipewire-pulse`: tag `1.6.12` -> `d3069f761fe7d6e54980d55d59de22ce8cdf6bb4` (`pipewire-1.6.12.tar`, `6daaa5d26ffdaebcfb22f9434bd5df522dd608c54ce9011198c1615f9bd6bad0`)
+     - `libpulse`: commit `77d25a1e613095bdf87a1d13b65e7c330565077a` (`pulseaudio-17.0+r134+g77d25a1e6.tar`, `0784b8c4d97e3a927a7c6e3762c61fefe1d6beba6c56e28be0b1b5ad2d3c529e`)
+     - `libcamera`: tag `v0.7.2` -> `191e202178f02430b5942397c70d215cdd2056fa` (`libcamera-v0.7.2.tar`, `7340fd2d094c64cd8197bf6b089a43c8f0152d42ab7be6652672e107a13a0305`; optional local cache updated to `.build/src/libcamera-v$pkgver.tar`)
+     - `mesa-turnip-git`: commit `42859b98440e52b55bc8e48e1d68b70a21e33fd0` (`mesa-42859b98440e52b55bc8e48e1d68b70a21e33fd0.tar`, `1a40a702806a7f849f17c346bdfd24a64d5efbce10e9e45d8b0a7244b1fd7b94`; replaced GitLab URL and `'SKIP'`)
+     - `libssc`: tag `v0.4.4` -> `0cf77b93b55752da34dca2dcecc06fca8665184b` (`libssc-0.4.4.tar`, `c2f5fc897bbf0b4d20673613bc81473f51e01758b0907ac1a59e2123e9ef065b`, prefix `libssc/`)
+     - `qsee-supplicant`: tag `v0.1.1` -> `5ea41d1b3c98edd03ad4e643b3bc72ff72cee074` (`qsee-supplicant-0.1.1.tar`, `1c760f971869ada5f5f3236bdd370d6eb588c3e785c04f5d5a085e030e3cf387`)
+     - `libfprint`: commit `430e24e538ba137b6edcfe2e1b3b8cc29c66fa6a` (`libfprint-430e24e538ba137b6edcfe2e1b3b8cc29c66fa6a.tar`, `047b2f4f192b5201e5cf46e929f159f6f36a5c076fc14dd659bd46a5bc2c2259`)
+  3. Replaced `'SKIP'` on `libgtop-arm64-model-name.patch` in
+     `packages/local/libgtop/PKGBUILD` with
+     `791e502806bbcf085224e1fa614cd895de1b44c93acb6bb8145c714baff02507`.
+  4. Expanded `tests/run.sh` to assert zero `'SKIP'`/`"SKIP"` across all
+     `packages/local/*/PKGBUILD` and zero dynamic git archive URLs in
+     `scripts/build-local-pkgs.sh` and `packages/local/*/PKGBUILD` (excluding
+     `packages/local/linux-elish/PKGBUILD`'s sha512-pinned standalone
+     `_v4l2lb_url`), and added offline `tests/test-fetch-git-archive.sh`.
+- Verification (host, 2026-12-29):
+  - Live `fetch_git_archive` in `/tmp` produced byte-identical double-run
+    `.tar` digests for all 7 migrated packages plus existing
+    `iio-sensor-proxy` (`3346c2653724f7fa4f4048f9fa9cb36a38c6dfd12706024f147e7e2ba5e401a6`)
+    and `wireplumber` (`fd5e272e79bb05db3b1fc5d30075481a3d7c9cf24c4c097796d6c90d01a32384`).
+  - `patch --batch --dry-run` and sequential apply succeeded for every local
+    patch across `pipewire-pulse`, `libpulse`, `libcamera`, `libssc`,
+    `qsee-supplicant`, and `libfprint`; `meson.build` and license files were
+    verified in `mesa-turnip-git`.
+  - `bash -n scripts/build-local-pkgs.sh`, `bash tests/test-fetch-git-archive.sh`,
+    `bash tests/run.sh`, and `bash scripts/audit-hygiene.sh` all passed.
+
+### B-228 — `glycin-jxl` wallpaper/image decodes can spike big cores (2026-12-29)
+
+- **Status:** Device verified 2026-12-29 (CSOT, `glycin 2.2.6-2`, `elish-system-tweaks 1.0.0-3`).
+- Symptom (upstream GNOME Settings JXL wallpaper decode issue; adapted from
+  the `Enttyy` fork's `fix/glycin-jxl-cpu-guard` branch): opening or decoding
+  JPEG XL images/wallpapers via `glycin-jxl` allows `libjxl`'s
+  `ResizableRunner` to fan out across all cores (including SM8250 big/prime
+  cores) at default scheduling priority.
+- Root cause: Arch's `extra/glycin` (`2.2.6`) invokes
+  `/usr/lib/glycin-loaders/2+/glycin-jxl` directly from
+  `/usr/share/glycin-loaders/2+/conf.d/glycin-jxl.conf` with unrestricted CPU
+  affinity and default nice level. (The Fedora-based reference patch referenced
+  `/usr/libexec/...` and overrode the packaged `/usr/share/...` config
+  directly, which would conflict with `extra/glycin` upgrades on Arch; a
+  process-lifetime wall-clock `timeout 15s` wrapper was also caught on device
+  killing healthy pooled loaders mid-decode.)
+- Fix (`elish-system-tweaks 1.0.0-3`, `packages/local/elish-system-tweaks/`):
+  1. Added `elish-glycin-jxl` (installed to `/usr/lib/elish/elish-glycin-jxl`,
+     mode `0755`), wrapping Arch's `/usr/lib/glycin-loaders/2+/glycin-jxl "$@"`
+     with `exec /usr/bin/taskset --cpu-list 0 /usr/bin/nice -n 10`. Pinning to
+     `cpu 0` (Cortex-A55 little core on SM8250) keeps `ResizableRunner`
+     single-threaded and off big cores at low priority. A wall-clock `timeout`
+     is intentionally omitted because `glycin 2.2.6` pools and reuses loader
+     processes across requests; `glycin`'s own `bwrap --die-with-parent` and
+     pool reaper manage process lifetime.
+  2. Added `glycin-jxl.conf` (installed to
+     `/usr/local/share/glycin-loaders/2+/conf.d/glycin-jxl.conf`, mode `0644`)
+     mirroring Arch `glycin 2.2.6`'s `[loader:image/jxl]` and
+     `[editor:image/jxl]` keys with `Exec=/usr/lib/elish/elish-glycin-jxl`.
+     `glycin_core::config` searches `/usr/local/share/glycin-loaders/2+/conf.d`
+     before `/usr/share/glycin-loaders/2+/conf.d` (first-match wins), giving a
+     zero-conflict pacman override without touching `extra/glycin`'s files.
+  3. Updated `scripts/build-rootfs.sh` `verify_rootfs_payload()` (when
+     `SKIP_LOCAL_PKGS=0`) to assert `/usr/lib/elish/elish-glycin-jxl`,
+     `/usr/local/share/glycin-loaders/2+/conf.d/glycin-jxl.conf`, its `Exec=`
+     line, and executable `/usr/bin/{taskset,nice}`.
+  4. Added `tests/test-glycin-jxl-guard.sh` (static, config, packaging,
+     checksum, `build-rootfs.sh` gate, no-`timeout` regression guard, and
+     offline behavioral checks for argv passthrough, `affinity={0}`, and
+     `nice+10`), wired it into `tests/run.sh`, and updated the
+     `elish-system-tweaks` source-count check in
+     `tests/test-autorotate-toggle.sh` (6 → 8).
+- Verification (device CSOT, 2026-12-29, `glycin 2.2.6-2`, built and installed
+  on-device as `elish-system-tweaks 1.0.0-3`):
+  - Initial `timeout 15s` draft failed pooled multi-decode testing on CSOT:
+    `adwaita-d.jxl` (4096×4096) took 6.39 s, followed by a 3 s pause, and the
+    second decode died at `t=15.07s` with
+    `gly-loader-error: Remote error: org.freedesktop.zbus.Error: i/o error (0)`.
+  - After removing `timeout` and rebuilding/reinstalling `elish-system-tweaks
+    1.0.0-3` (`elish-glycin-jxl` sha256 `0e77bc9d…`, `0:0 755`;
+    `glycin-jxl.conf` sha256 `9d0b72e3…`, `0:0 644`; `pacman -Qkk glycin` ->
+    `38 files, 0 changed`):
+    - `RUST_LOG=glycin=debug` (default `XDG_DATA_DIRS`) confirmed
+      `/usr/local/share/glycin-loaders/2+/conf.d/glycin-jxl.conf` loaded and
+      spawned `/usr/lib/elish/elish-glycin-jxl --dbus-fd 13` inside
+      `bwrap` + `--seccomp`.
+    - Pooled 3× decode of `/usr/share/backgrounds/gnome/adwaita-d.jxl`
+      (4096×4096, 3 s pause between #1 and #2) passed past 15 s: `t=6.24s`,
+      `t=15.65s`, `t=22.04s` (`rc=0`).
+    - Heaviest shipped GNOME wallpaper `pixel-pusher-l.jxl` (4.6 MB,
+      4096×4096) decoded cleanly in `4.30s` (`rc=0`).
+- Verification (host, 2026-12-29): `bash tests/test-glycin-jxl-guard.sh`,
+  `bash tests/run.sh`, and `bash scripts/audit-hygiene.sh`.
+
+### B-229 — `sc8551_cp_manager` missing platform `.shutdown` hook (2026-12-29)
+
+- **Status:** Device verified 2026-12-29 (CSOT, `linux-elish 7.3.8-28`).
+- Symptom (found during Issue #2 shutdown/reboot hang code audit):
+  `sc8551_cpm_driver` implemented `.remove` and PM sleep ops
+  (`sc8551_cpm_suspend` / `sc8551_cpm_resume`), but no `.shutdown` callback.
+  Issue #2's shutdown/reboot hang root cause remains pending `4xf00`'s Debug
+  Mode logs; this entry tracks only the confirmed missing lifecycle hook.
+- Root cause: during reboot or poweroff the kernel invokes `.shutdown` without
+  removing the platform device, so `sc8551_cp_manager` kept its
+  `power_supply` notifier registered, left `reg_work`/`keepalive_work` active,
+  and did not turn off SC8551 charge pumps or release PPS while underlying
+  I2C/TCPM/charger devices tore down.
+- Fix (`configs/kernel/patches/0035-power-sc8551-cp-manager-add-shutdown-hook.patch`,
+  `configs/kernel/patches/series`, `packages/local/linux-elish/PKGBUILD`
+  `pkgrel 27 → 28`):
+  1. Factored shared teardown into `sc8551_cpm_quiesce(struct sc8551_cpm *cpm)`:
+     marks `suspended=true` and `auto_mode=false` with `WRITE_ONCE()`,
+     unregisters `psy_nb` and clears `psy_nb.notifier_call = NULL` so teardown
+     is idempotent, cancels `reg_work` and `keepalive_work` synchronously, and
+     calls `sc8551_cpm_fallback_smb5(cpm, TCPM_PSY_FIXED_ONLINE, QCOM_SMB5_ICL)`
+     under `cpm->lock`.
+  2. Updated `sc8551_cpm_remove()` to call `sc8551_cpm_quiesce(cpm)` followed
+     by `debugfs_remove_recursive(cpm->dbgfs)`.
+  3. Added `sc8551_cpm_shutdown(struct platform_device *pdev)` (with a
+     defensive `if (!cpm) return;` guard) calling `sc8551_cpm_quiesce(cpm)` and
+     wired `.shutdown = sc8551_cpm_shutdown,` into `sc8551_cpm_driver`.
+  4. Left historical patches `0013`–`0016` and `0034` untouched. Confirmed
+     `sc8551_cpm_probe()` sets `platform_set_drvdata(pdev, cpm)` before any
+     post-init registration and has no failure returns afterwards.
+- Verification (host, 2026-12-29):
+  - Downloaded `linux-elish-7.3.8.tar.gz` into `.build/dl/` and matched
+    `KERNEL_SHA512` (`3b9d89ef…97ddf`).
+  - Re-extracted pristine `.build/kbuild/src/linux-elish-7.3.8` and applied all
+    35 patches `0001`–`0035` with `patch -p1 --fuzz=0` (`0035` applied with zero
+    fuzz and zero offsets).
+  - `bash scripts/check-kernel-patches.sh --patches configs/kernel/patches --tree .build/kbuild/src/linux-elish-7.3.8`
+    passed (`patchset=8d3c2866c3fe0d2b96db9a27675a25d88dc639489465ac0b3c1602ff026cedfa patches=35`, reverse fuzz 0).
+  - `bash scripts/check-kernel-quality.sh --checkpatch --tree .build/kbuild/src/linux-elish-7.3.8`
+    passed (`28 finding(s), 28 baselined, 0 new, 0 stale`); direct
+    `scripts/checkpatch.pl --strict --no-signoff` on `0035` reported
+    `0 errors, 0 warnings, 0 checks, 50 lines checked`.
+  - Compiled `drivers/power/supply/sc8551_cp_manager.o` with
+    `ARCH=arm64 LLVM=1 W=1` (`CONFIG_CHARGER_SC8551=y`,
+    `CONFIG_CHARGER_SC8551_CP_MANAGER=y`): exit 0, zero warnings; `llvm-nm`
+    confirms `sc8551_cpm_shutdown`, `sc8551_cpm_remove`, and `sc8551_cpm_driver`
+    present.
+- Verification (device CSOT, 2026-12-29, `linux-elish 7.3.8-28`):
+  - Full host build `scripts/build-kernel.sh` (`JOBS=16 KERNEL_W=1`): `applied=35 already-present=0`,
+    `Image` sha256 `1ff8357a6c631654f72f1fcfa20ffff4ac987caa088a94ece9cc99981d633363`;
+    `check-kernel-quality.sh --w1-log` reported `0 warning(s) in patched files, 0 baselined, 0 new`.
+  - Packaged `linux-elish-7.3.8-28` and `linux-elish-headers-7.3.8-28`;
+    `check-kernel-headers.sh` and `check-package-quality.sh --allow-missing-namcap`
+    (incl. E2 `aarch64` ELF scan) passed.
+  - Installed on CSOT via `pacman -U`; `80-elish-boot-kernel.hook` synced
+    `/boot/vmlinuz-linux-elish` (`1ff8357a…`, matching `/usr/lib/modules/7.3.8/vmlinuz`)
+    and `90-mkinitcpio-install` rebuilt both initramfs images.
+  - Reboot #1 (exiting old `7.3.8-27`) hung on a black screen and required a
+    manual Vol+ + Power hard reset (consistent with the user's report of
+    post-kernel-update reboot hangs; see `B-230` for the captured `ramoops`
+    panic).
+  - Once booted into `7.3.8-28` (`1ff8357a…`), `/proc/kallsyms` confirmed
+    `sc8551_cpm_remove` and `sc8551_cpm_shutdown` present; `sc8551_cp_manager`
+    debugfs reported `auto=1`, `charge_limit=80`, `charge_paused=0`,
+    `charge_hold=0`, `charge_bypass=0`, `bypass_icl=0`, `smb5=2`, `cp=0`.
+    (Pre-Reboot #2 `elish-bt-autoconnect.service` was in `start-limit-hit`.)
+  - Reboot #2 (warm reboot **from** `7.3.8-28`, exercising `0035`'s
+    `sc8551_cpm_shutdown()`): completed cleanly back into `7.3.8-28` with
+    `0 loaded units listed` (`systemctl --failed`), `sc8551_cp_manager` healthy
+    (`auto=1`, `charge_limit=80`, `smb5=2`, `cp=0`),
+    `elish-charge-control.service` / `elish-camera-bridge.service` /
+    `elish-autorotate.service` all `active`, and `/sys/fs/pstore` empty.
+    (`journalctl -b -1` unavailable under volatile `log2ram`.)
+  - Note: this verifies the `sc8551_cpm_shutdown` hook on CSOT; it does **not**
+    by itself fix the separate `nt36523_ts` shutdown use-after-free panic
+    (`B-230`) or close Issue #2 pending `4xf00`'s Debug Mode logs.
+
+### B-230 — `nt36523_ts` shutdown use-after-free panic on `panel_unpreparing()` causes black-screen reboot/poweroff hangs (2026-12-29)
+
+- **Status:** Device verified 2026-12-29 (CSOT, `linux-elish 7.3.8-29`).
+- Symptom: reboot (and potentially poweroff, matching the Issue #2 report)
+  hangs on a black screen and requires a hard reset (~10 s Power or Vol+ +
+  Power), commonly seen when rebooting after a kernel update. Reproduced during
+  Reboot #1 from `7.3.8-27` (`#16`) on CSOT on 2026-12-29.
+- Evidence (`/sys/fs/pstore/console-ramoops-0` preserved on CSOT from a
+  `7.3.8 #16` `PID 1 Comm: shutdown` crash):
+  - `Unable to handle kernel paging request at virtual address dfffffbfffffff78`
+  - `pc : flush_workqueue_prep_pwqs+0x78/0x1cc` / `lr : __flush_workqueue+0x408/0x4fc`
+  - Call trace: `panel_unpreparing` (`[nt36523_ts]`) → `drm_panel_unprepare` →
+    `panel_bridge_atomic_post_disable` → … → `drm_atomic_helper_shutdown` →
+    `msm_kms_shutdown` → `platform_shutdown` → `device_shutdown`
+  - `Kernel panic - not syncing: Attempted to kill init! exitcode=0x0000000b`
+- Root cause (`drivers/input/touchscreen/nt36523/nt36xxx.c`):
+  1. `nvt_ts_shutdown()` (line `1605`) calls `destroy_workqueue(ts->event_wq)`
+     without clearing `ts->event_wq` or gating the DRM panel follower callbacks.
+  2. `panel_unpreparing()` (line `1846–1847`) guards with `if (ts->event_wq)`
+     and calls `flush_workqueue(ts->event_wq)`. Whenever `device_shutdown()`
+     tears down `nt36523_ts` before `msm_kms`, the freed pointer is still
+     non-NULL, causing a deterministic UAF panic inside PID 1 `shutdown`.
+- Fix (`linux-elish 7.3.8-29`):
+  - Added `configs/kernel/patches/0036-input-nt36523-fix-shutdown-workqueue-uaf.patch`
+    (36 patches total, patchset `2349a10a15986119fc9a6e3193107bdd987942c995c31ecee1df109a7e3428ab`):
+    adds `bool shutting_down` to `struct nvt_ts_data` (`nt36xxx.h`), sets
+    `WRITE_ONCE(ts->shutting_down, true)` and atomically detaches
+    `event_wq = xchg(&ts->event_wq, NULL)` before `destroy_workqueue()` in
+    `nvt_ts_shutdown()`, and gates `panel_prepared()` / `panel_unpreparing()`
+    with `READ_ONCE(ts->shutting_down)` and `READ_ONCE(ts->event_wq)`.
+    (Did not call `drm_panel_remove_follower()` inside `nvt_ts_shutdown()`
+    because it invokes `panel_unpreparing()` itself and devm already owns it.)
+  - Added pre-existing upstream `W=1` waiver to
+    `configs/kernel/w1-baseline.txt` (`nt36xxx.c` unused `pen_battery`
+    variable, exposed when `0036` began patching the file).
+  - Bumped `packages/local/linux-elish/PKGBUILD` `pkgrel` `28 -> 29`.
+- Verification (2026-12-29):
+  - Host gates: `checkpatch.pl --strict --no-signoff` (`0 errors, 0 warnings, 0 checks`),
+    `check-kernel-patches.sh --tree` (`36 patches, 0001..0036`, fuzz 0, 50 files),
+    `check-kernel-quality.sh --checkpatch` (`28 finding(s), 28 baselined, 0 new`),
+    `--w1-log` (`1 warning(s), 1 baselined, 0 new`),
+    `build-kernel.sh` (`JOBS=16 KERNEL_W=1`, `795 s`, `Image` SHA-256
+    `749d1e2ecb427470b5b8fb46e1e0e309af65ba23e5acdda0169b1d3d0124656f`),
+    `check-kernel-headers.sh --pkg` (`OK`), and
+    `check-package-quality.sh --allow-missing-namcap` (`aarch64` ELF verified
+    for both packages).
+  - CSOT device verification (`<device-ip>`): installed `linux-elish` and
+    `linux-elish-headers 7.3.8-29`, verified `/boot/vmlinuz-linux-elish` and
+    `/usr/lib/modules/7.3.8/vmlinuz` both matched `749d1e2e...` with 4 DTBs and
+    both initramfs images regenerated. Passed 3 consecutive reboots:
+    - Reboot #1 (exiting `7.3.8-28` → entering `7.3.8-29`, `boot_id`
+      `005fb949-9f28-4588-98ad-278b7385d950`): `uname` `7.3.8 #2 SMP PREEMPT Tue Dec 29 19:09:17 CST 2026`,
+      `0 loaded units listed`, `nt36523_ts` loaded (`fw_ver = 0x1A`, `PID=5961`),
+      `sc8551-cp-manager` ready, `elish-charge-control` / `elish-camera-bridge` /
+      `elish-autorotate` all `active`. Stale `console-ramoops-0` contained the
+      previous clean `7.3.8-28` reboot log ending with `Restarting system`
+      (no panic/Oops); cleared before Reboot #2.
+    - Reboot #2 (first warm reboot FROM `7.3.8-29`, exercising `0035` + `0036`,
+      `boot_id` `21794da7-6527-42c6-9248-bd8e98795d65`): `0 loaded units listed`,
+      `nt36523_ts` (`fw_ver = 0x1A`, `PID=5961`) and services `active`,
+      `/sys/fs/pstore` empty.
+    - Reboot #3 (second consecutive warm reboot FROM `7.3.8-29`, `boot_id`
+      `d7b6a653-c905-4888-b1db-56ca4e0ef16b`): `Image` SHA-256 matched,
+      `0 loaded units listed`, `nt36523_ts` + `panel_prepared` +
+      `sc8551-cp-manager` + services `active`, `/sys/fs/pstore` empty.
+
 ## Closed records kept for traceability
 
 | ID | Subject | Outcome |

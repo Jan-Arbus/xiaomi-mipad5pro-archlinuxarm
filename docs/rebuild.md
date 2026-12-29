@@ -22,11 +22,30 @@ keep `jobs=4` and `f2fs_size=8589934592`. `output_date` defaults to the UTC date
 `ci` tests the host scripts; `build-boot` alone does **not** produce an installable system.
 The boot job compiles on native `ubuntu-26.04-arm`; the rootfs job starts on a separate
 `ubuntu-24.04-arm` host and consumes the first job's artifact, not its build directory.
-To reuse a boot stage later, use its full-image run ID **and original output date** at the same commit.
+To reuse a boot stage later, pass its full-image `reuse_boot_run_id` (and
+optional `reuse_boot_date` when the artifact came from a different UTC date);
+Job 2 verifies `boot-stage.inputs`, `kernel/elish-patchset` and `u-boot.inputs`
+so cross-commit and cross-date reuse is allowed whenever boot inputs still
+match (unrelated edits under `docs/`, `configs/rootfs/` or non-kernel local
+packages leave the digest unchanged).
 
 Download **both** `elish-flashable-boot-<DATE>` and `elish-flashable-rootfs-<DATE>`
 from the successful run. Follow [the flash guide](flash-guide.md#first-installation) to
 verify them together. A green workflow verifies files; it does not test a tablet.
+
+GitHub Release assets have a 2 GiB per-file limit (Actions artifacts do not).
+When preparing a Release, pass the opt-in boolean input
+`split_for_release: true` to `build-full-image` (default `false`; permissions
+remain `contents: read`). It runs `scripts/split-release-assets.sh --split` on
+`gnome-rootfs/linux-rootfs-f2fs.img.zst` and
+`gnome-rootfs/ArchLinux-aarch64-elish-gnome-rootfs.tar.zst`, splitting any file
+≥ 2 GiB into `1500M` `<name>.partNN` chunks with `SHA256SUMS.parts`,
+`SHA256SUMS.full`, and any companion `.img.sha256` sidecar, and uploads them as
+`elish-release-parts-<DATE>`. Reassemble and verify with
+`bash scripts/split-release-assets.sh --join --parts-dir <dir> --out-dir <out>`
+(or `sha256sum -c SHA256SUMS.parts`, `cat <file>.part* > <file>`, and
+`sha256sum -c SHA256SUMS.full`), then decompress `linux-rootfs-f2fs.img.zst` and
+check `linux-rootfs-f2fs.img.sha256`.
 
 ## Clean host build
 
@@ -200,6 +219,11 @@ dropped by `olddefconfig` fails the kernel build instead of surfacing at boot.
 The fragments include `configs/kernel/fragments/95-elish-thinlto.config`
 (`CONFIG_LTO_CLANG_THIN=y`), which `config-requirements` asserts; **ThinLTO
 kernel device verification is pending a fresh full-flash test** (D-023).
+On constrained local build hosts (~8 GiB RAM without swap), ThinLTO linking
+combined with `pahole` BTF generation can exceed 7 GiB RSS and trigger the OOM
+killer; local-only constrained builds may temporarily disable
+`CONFIG_DEBUG_INFO_BTF` / `CONFIG_DEBUG_INFO_BTF_MODULES` locally (never
+commit that override or disable BTF in CI/release builds).
 `ELISH_KCFLAGS` (default `-mtune=cortex-a77`) is passed as `KCFLAGS` by both
 `scripts/build-kernel.sh` and `packages/local/linux-elish/PKGBUILD`; override
 it in the environment for a different SM8250 tuning. The same assertion can be
@@ -211,8 +235,11 @@ bash scripts/check-kernel-config.sh --config "$B/kbuild/obj/.config" \
 ```
 
 `scripts/check-package-quality.sh` reads each package's `.PKGINFO` and asserts
-non-empty `pkgdesc`, `url` and `license`, then runs namcap and fails on any
-non-allowlisted `E:` line (warnings are printed). Pass one `--pkg` per file (or
+non-empty `pkgdesc`, `url` and `license`, runs a built-in `aarch64` ELF
+`e_machine` scan (streaming via `bsdtar` into `python3` from
+`scripts/lib/elf-arch.sh`, skipping `usr/lib/firmware/` and `lib/firmware/`;
+this runs even when `--allow-missing-namcap` is passed), then runs namcap and
+fails on any non-allowlisted `E:` line (warnings are printed). Pass one `--pkg` per file (or
 `--pkg-dir "$O/kernel"`). CI and local builds run the same script and arguments:
 it checks `namcap` on the host `PATH` first, and falls back to
 `$CHROOT/usr/bin/namcap` only when the host is native `aarch64`. On an x86_64
@@ -229,7 +256,8 @@ or the gate fails. `--dt-binding-check` runs `make dt_binding_check` only when
 the series touches devicetree bindings and prints a skip reason otherwise.
 `--w1-log FILE` inspects a `KERNEL_W=1` build log for warnings in the files
 the series touches (`configs/kernel/w1-baseline.txt`), and `--dtbs-check`
-runs `make CHECK_DTBS=1` limited to the two elish panel DTBs. Current
+runs `make CHECK_DTBS=1` limited to the four elish panel/fingerprint DTBs
+(`sm8250-xiaomi-elish-{csot,boe,csot-fpc,boe-fpc}.dtb`). Current
 dtbs_check warnings are recorded in `configs/kernel/dtbs-check-baseline.txt`:
 known entries do not block, any new warning does, and once the baseline is
 empty every warning blocks. CI runs the same commands (a host-only `ci.yml`
@@ -570,6 +598,7 @@ disable signature checking.
 | `scripts/check-package-quality.sh` | asserts `.PKGINFO` metadata (`pkgdesc`, `url`, `license`) and runs `namcap` with `scripts/lib/namcap-allowlist.txt` | `bsdtar`; `namcap` on host `PATH` or native aarch64 chroot |
 | `scripts/check-local-pkgs-cache.sh` | proves `.build/local-pkgs` was built from today's `packages/local` sources (every non-`.opt-in` file: PKGBUILD, patches, payload) | `packages/local`, the package cache |
 | `scripts/publish-pacman-repo.sh` | builds the static `aarch64/` `[elish]` pacman repository database tree + `REPO-INFO` ([pacman-repo.md](pacman-repo.md)) | `repo-add`, `bsdtar`, `sha256sum` |
+| `scripts/split-release-assets.sh` | splits deliverables ≥ 2 GiB into `1500M` GitHub-Release-ready parts with `SHA256SUMS.{parts,full}` (and `--join` verification); opt-in in CI via `split_for_release` | `split`, `sha256sum`, `python3` |
 | `scripts/fetch-hexagonfs.sh` / `scripts/fetch-gpu-firmware.sh` | device firmware trees (pinned commits). `fetch-gpu-firmware.sh --rootfs-out DIR` also writes the complete hexagonfs, so `--firmware DIR` supplies it and `fetch-hexagonfs.sh` is only the fallback | `git`, `rsync`, `curl` |
 
 The [full-image workflow](../.github/workflows/build-full-image.yml) splits these stages
@@ -578,11 +607,13 @@ stops after kernel packages, U-Boot and the kernel/package quality gates (a boot
 artifact has no ESP or rootfs). [ci.yml](../.github/workflows/ci.yml) runs `tests/run.sh`,
 the host-only `checkpatch` gate and drzee resolution; `publish-pacman.yml`
 (push on main path-filtered plus `workflow_dispatch` with `scope=auto|all|kernel|local-pkgs|mesa-turnip-git`)
-builds the sixteen-package `[elish]` repository (`linux-elish`,
+builds the twenty-one-package `[elish]` repository (`linux-elish`,
 `linux-elish-headers`, `libssc`, `iio-sensor-proxy`, `libgtop`,
 `elish-charge-control`, `qsee-supplicant`, `libfprint`,
 `elish-speaker-compressor`, `elish-speaker-dsp`, `pipewire-pulse`, `wireplumber`,
-`libpulse`, `elish-airoha-gnss`, `elish-display-color`, opt-in `mesa-turnip-git`) with the same `KERNEL_W=1` build and
+`libpulse`, `elish-airoha-gnss`, `elish-display-color`, `libcamera`,
+`libcamera-ipa`, `elish-camera-bridge`, `elish-camera`, `elish-system-tweaks`,
+opt-in `mesa-turnip-git`) with the same `KERNEL_W=1` build and
 `check-kernel-quality.sh` gates as `build-boot.yml`, verifies reused signed
 packages fail-closed, signs and verifies every package/database with the GPG
 preflight secrets, and publishes to the moving `pacman-latest` Release with a
@@ -601,6 +632,7 @@ there, so both are recorded and checked rather than assumed:
 | Artefact | Record | Check |
 |---|---|---|
 | kernel source tree and `kernel/` artifacts | `kernel/elish-patchset`: series digest, one SHA256 per patch. Listed in `kernel/SHA256SUMS`, as a `MANIFEST.kernel` row and in the aggregate `MANIFEST`/`SHA256SUMS` (target `-`), so `collect-manifest.sh` both lists it and cross-checks its digest | `check-kernel-patches.sh --tree <src>` while building; `--expect kernel/elish-patchset` when an artifact is reused (`build-release.sh --skip-kernel`, CI `reuse_boot_run_id`) |
+| Job 1 `boot-stage` artifact | `boot-stage.inputs`: deterministic digest of all repo inputs affecting Job 1 (`configs/kernel`, `configs/uboot`, `packages/local/linux-elish`, `90-elish.conf`, boot/gate scripts) | `scripts/lib/boot-stage-inputs.sh --write` in Job 1; `--verify` in Job 2 for cross-commit/cross-date `reuse_boot_run_id` + optional `reuse_boot_date` reuse |
 | `.build/local-pkgs` | `.source-<name>`: `source` digest of all package files (PKGBUILD, patches, payload), `file` basename, `package` SHA256 of the bytes | `check-local-pkgs-cache.sh`; `build-rootfs.sh` rebuilds only the stale names and fails if the cache stays incomplete |
 
 An artifact built before these records existed is refused once and has to be

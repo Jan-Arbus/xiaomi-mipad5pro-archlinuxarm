@@ -13,8 +13,8 @@ The repository publishes twenty-one packages:
 
 | Package | Source | Notes |
 |---|---|---|
-| `linux-elish` | `packages/local/linux-elish` | kernel, modules, DTBs, EFI-stub `vmlinuz`; owns `/boot/vmlinuz-linux-elish` through the boot-kernel hook (B-195) |
-| `linux-elish-headers` | `packages/local/linux-elish` | aarch64 headers and Kbuild helpers |
+| `linux-elish` | `packages/local/linux-elish` | `7.3.8-29` kernel (`0001`–`0036`, incl. `sc8551_cp_manager` `.shutdown` hook, B-229, and `nt36523_ts` shutdown `event_wq` UAF fix, B-230 — both **device-verified CSOT 2026-12-29**), modules, DTBs, EFI-stub `vmlinuz`; owns `/boot/vmlinuz-linux-elish` through the boot-kernel hook (B-195) |
+| `linux-elish-headers` | `packages/local/linux-elish` | `7.3.8-29` aarch64 headers and Kbuild helpers |
 | `libssc` | `packages/local/libssc` | Qualcomm sensor library with error-propagation fix |
 | `iio-sensor-proxy` | `packages/local/iio-sensor-proxy` | sensor daemon with claim-race fix |
 | `libgtop` | `packages/local/libgtop` | arm64 CPU model name fix for the GNOME About page |
@@ -30,9 +30,9 @@ The repository publishes twenty-one packages:
 | `elish-display-color` | `packages/local/elish-display-color` | `1.0.0-5` stock HyperOS 1 display color calibration, ICC/LUT profiles, `elish-hdr` wrapper, CLI and GTK4 GUI |
 | `libcamera` | `packages/local/libcamera` | `0.7.2-9` local split rebuild with OV13B10/OV8856 helpers, GPU SoftISP + 17×13 EEPROM LSC, silent anti-shake Contrast-AF, `configuration.yaml`, tuning YAMLs and `82-elish-camera-hw.rules` |
 | `libcamera-ipa` | `packages/local/libcamera` | `0.7.2-9` signed IPA companion package for `libcamera` |
-| `elish-camera-bridge` | `packages/local/elish-camera-bridge` | `1.0.0-3` on-demand auto-rotating PipeWire/libcamera → `v4l2loopback` bridge plus `v4l2loopback` load/modprobe/WirePlumber hide configs |
+| `elish-camera-bridge` | `packages/local/elish-camera-bridge` | `1.0.0-4` on-demand auto-rotating PipeWire/libcamera → `v4l2loopback` bridge with serialized camera switching and `EBUSY` retry recovery (B-226; device-verified CSOT 2026-12-29), plus `v4l2loopback` load/modprobe/WirePlumber hide configs |
 | `elish-camera` | `packages/local/elish-camera` | `1.0.0-2` GTK4/Libadwaita + native `libcamera` 13 MP/8 MP touch camera app with EXIF and flash |
-| `elish-system-tweaks` | `packages/local/elish-system-tweaks` | `1.0.0-1` `elish-autorotate` service/script (DPMS + SLPI batching + lock-stop) and `elish-pcie-aspm.conf` (`powersupersave`) |
+| `elish-system-tweaks` | `packages/local/elish-system-tweaks` | `1.0.0-3` `elish-autorotate` service/script (DPMS + SLPI batching + lock-stop), `elish-pcie-aspm.conf` (`powersupersave`), BLE low-latency defaults, and zero-conflict `/usr/local/share/glycin-loaders/2+/conf.d/glycin-jxl.conf` `glycin-jxl` CPU 0 / `nice -n 10` guard (B-228; device-verified CSOT 2026-12-29) |
 | `mesa-turnip-git` | `packages/local/mesa-turnip-git` | opt-in Turnip snapshot; `provides=('vulkan-freedreno')`, `conflicts=('vulkan-freedreno')` ([gpu-turnip.md](gpu-turnip.md)) |
 
 `mesa-turnip-git` carries `.opt-in`: the default image still ships the
@@ -55,13 +55,14 @@ installs the normalized filename (B-216).
   or desktop entry invalidates the cached package.
 - A package in `[elish]` must use `arch=('aarch64')` so its asset name
   (`-aarch64.pkg.tar.zst`) matches workflow globs and publication checks. Keep
-  the default local list (`libssc`, `iio-sensor-proxy`, `libgtop`,
+  the default local list (16 packages: `libssc`, `iio-sensor-proxy`, `libgtop`,
   `elish-charge-control`, `qsee-supplicant`, `libfprint`,
   `elish-speaker-compressor`, `pipewire-pulse`, `wireplumber`, `libpulse`,
-  `elish-airoha-gnss`),
+  `elish-airoha-gnss`, `elish-display-color`, `libcamera`,
+  `elish-camera-bridge`, `elish-camera`, `elish-system-tweaks`),
   the rootfs inventory in `scripts/build-rootfs.sh`,
   `.github/workflows/publish-pacman.yml` (`LOCAL_PKGS`/`ALL_PKGS`, path maps,
-  reuse lists and the fifteen-package database check),
+  reuse lists and the twenty-one-package database check),
   `.github/workflows/build-full-image.yml`, tests and docs in sync when adding
   or removing a package.
 - `elish-charge-control` deliberately keeps its former overlay paths
@@ -84,7 +85,7 @@ installs the normalized filename (B-216).
 | `elish.db.tar.gz` | package database (real file) |
 | `elish.files.tar.gz` | file-list database (real file) |
 | `elish.db`, `elish.files` | symlinks to the real databases, created by `repo-add` |
-| `*.pkg.tar.zst` | the fifteen published packages |
+| `*.pkg.tar.zst` | the twenty-one published packages |
 | `*.pkg.tar.zst.sig` | detached package signatures (signed or verified during publish) |
 | `elish.db.tar.gz.sig`, `elish.files.tar.gz.sig` | database signatures from `repo-add -s` |
 | `elish.db.sig`, `elish.files.sig` | symlinks to the real database signatures when signed |
@@ -382,7 +383,7 @@ plus `scripts/make-aarch64-chroot.sh`, `scripts/build-kernel-pkg.sh`,
 `scripts/build-local-pkgs.sh` and `scripts/check-package-quality.sh`
 (`--require-namcap`). The workflow then runs `publish-pacman-repo.sh` with
 `--sign-key`, `--require-signed` and (when the passphrase secret is set)
-`--gpg-passphrase-file`, verifies all package entries in `elish.db.tar.gz` (seven in the original publication; fifteen in the current set)
+`--gpg-passphrase-file`, verifies all package entries in `elish.db.tar.gz` (seven in the original publication; twenty-one in the current set)
 and verifies every package and database/files signature with `gpg --batch
 --status-fd 1 --verify`, requiring a `VALIDSIG` fingerprint matching
 `ELISH_GPG_KEY_FPR`. It uploads a 90-day rollback artifact
@@ -471,3 +472,11 @@ GTK4/Libadwaita app, mutually exclusive with `elish-speaker-compressor` via
 this set built and signed all packages but failed the hardcoded 14-package
 verification check (B-223); the count and documentation were updated to 15
 and the rerun is pending.
+
+The repository set subsequently expanded to twenty-one packages (adding
+`elish-display-color`, `libcamera`, `libcamera-ipa`, `elish-camera-bridge`,
+`elish-camera` and `elish-system-tweaks`). Local updates on 2026-12-29: `elish-camera-bridge` `1.0.0-4` (B-226),
+`elish-system-tweaks` `1.0.0-3` (B-228) and `linux-elish`/`linux-elish-headers`
+`7.3.8-29` (`0035`/B-229 + `0036`/B-230) are device-verified on CSOT (2026-12-29); deterministic
+`fetch_git_archive` pinning (B-227) is host-verified. CI publication for all
+four is pending.
