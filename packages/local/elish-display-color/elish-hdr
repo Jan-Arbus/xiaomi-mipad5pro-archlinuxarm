@@ -1,12 +1,6 @@
-#!/usr/bin/bash
-# Switch the panel between SDR and HDR on GNOME (gdctl) or Denial (denialctl).
-#
-# GNOME 51.2: wraps `gdctl set -L -M DSI-1 --primary --color-mode bt2100`.
-#   With kernel patches 0005 (stock 500 cd/m^2 EDID) and 0030 (hdr_curve=4 auto
-#   ST.2084 PQ->500 nit P3 tone map), bt2100 tone-maps PQ cleanly in hardware.
-# Denial: wraps `denialctl color hdr DSI-1 on <white> srgb` so Denial's 16-bit
-#   AB4H pipeline tone-maps HDR directly to the SDR panel signal (use `on-pq`
-#   to emit raw BT.2020 PQ for debugging msm.hdr_curve).
+#!/bin/bash
+# Switch the panel between SDR and HDR on KDE (kscreen-doctor), GNOME (gdctl),
+# or Denial (denialctl).
 set -euo pipefail
 
 CONNECTOR=${ELISH_HDR_CONNECTOR:-DSI-1}
@@ -15,7 +9,7 @@ BACKEND_OVERRIDE=${ELISH_HDR_BACKEND:-auto}
 usage() {
     cat >&2 <<EOF
 usage: ${0##*/} [on [WHITE]|on-pq [WHITE]|off|status]
-  on [WHITE]     enable HDR (GNOME: bt2100; Denial: srgb tone-map, default 203 nit)
+  on [WHITE]     enable HDR (KDE: hdr+wcg; GNOME: bt2100; Denial: srgb tone-map)
   on-pq [WHITE]  enable raw BT.2020 PQ HDR output (Denial debug / msm.hdr_curve)
   off            switch back to SDR default
   status         show current HDR / colour mode state
@@ -23,9 +17,32 @@ EOF
     exit 2
 }
 
+is_kde_session() {
+    local de="${XDG_CURRENT_DESKTOP:-} ${XDG_SESSION_DESKTOP:-} ${DESKTOP_SESSION:-}"
+    case "${de,,}" in
+        *kde*|*plasma*) return 0 ;;
+    esac
+    if [ -n "${KDE_FULL_SESSION:-}" ] || [ -n "${KDE_SESSION_VERSION:-}" ]; then
+        return 0
+    fi
+    return 1
+}
+
+kscreen_output_block() {
+    kscreen-doctor -o 2>/dev/null \
+        | sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' \
+        | awk -v out="$CONNECTOR" '
+            /^Output:/ {
+                len = length(out)
+                in_target = (index($3, out) == 1 && (length($3) == len || substr($3, len + 1, 1) == "-"))
+            }
+            in_target { print }
+        '
+}
+
 detect_backend() {
     case "$BACKEND_OVERRIDE" in
-        gnome|denial)
+        kde|gnome|denial)
             printf '%s\n' "$BACKEND_OVERRIDE"
             return 0
             ;;
@@ -34,11 +51,15 @@ detect_backend() {
                 printf 'denial\n'
                 return 0
             fi
+            if command -v kscreen-doctor >/dev/null 2>&1 && (is_kde_session || kscreen-doctor -o >/dev/null 2>&1); then
+                printf 'kde\n'
+                return 0
+            fi
             printf 'gnome\n'
             return 0
             ;;
         *)
-            echo "error: invalid ELISH_HDR_BACKEND '$BACKEND_OVERRIDE' (expected auto|gnome|denial)" >&2
+            echo "error: invalid ELISH_HDR_BACKEND '$BACKEND_OVERRIDE' (expected auto|kde|gnome|denial)" >&2
             return 1
             ;;
     esac
@@ -61,6 +82,17 @@ gnome_set_color_mode() {
 }
 
 case "$BACKEND:$CMD" in
+    kde:on|kde:on-pq)
+        exec kscreen-doctor "output.${CONNECTOR}.hdr.enable" "output.${CONNECTOR}.wcg.enable"
+        ;;
+    kde:off)
+        exec kscreen-doctor "output.${CONNECTOR}.hdr.disable" "output.${CONNECTOR}.wcg.disable"
+        ;;
+    kde:status)
+        kscreen_output_block \
+            | grep -E '^[[:space:]]*(HDR|Wide Color Gamut|SDR brightness|Peak brightness|ICC profile|Color profile source):' \
+            | sed 's/^[[:space:]]*//'
+        ;;
     denial:on)
         white=${2:-203}
         exec denialctl color hdr "$CONNECTOR" on "$white" srgb

@@ -1,4 +1,4 @@
-#!/usr/bin/bash
+#!/bin/bash
 # Manage stock HyperOS 1 display color profiles, Night Light eye care, and
 # NT36523 panel CABC on Xiaomi Pad 5 Pro (elish).
 set -euo pipefail
@@ -6,7 +6,7 @@ set -euo pipefail
 DT_ROOT=${ELISH_DISPLAY_DT_ROOT:-/proc/device-tree}
 DSI_OF_GLOB=${ELISH_DISPLAY_DSI_OF_GLOB:-/sys/bus/mipi-dsi/devices/*/of_node/compatible}
 ICC_DIR=${ELISH_DISPLAY_ICC_DIR:-/usr/share/color/icc/elish}
-GEN_SCRIPT=${ELISH_DISPLAY_GEN:-/usr/local/lib/elish-display-color/generate-icc.py}
+GEN_SCRIPT=${ELISH_DISPLAY_GEN:-/usr/lib/elish-display-color/generate-icc.py}
 CONF_FILE=${ELISH_DISPLAY_CONF:-${XDG_CONFIG_HOME:-$HOME/.config}/elish-display-color.conf}
 CABC_GLOB=${ELISH_DISPLAY_CABC_GLOB:-/sys/bus/mipi-dsi/devices/*/cabc_mode}
 CONNECTOR=${ELISH_DISPLAY_CONNECTOR:-DSI-1}
@@ -18,13 +18,14 @@ usage: ${0##*/} <command> [args]
   status                              show panel, backend, ICC, Night Light, CABC, HDR status
   generate [DIR]                      generate stock BOE/CSOT ICC profiles & .cube LUTs
   mode <original|vivid|p3|warm|cold|off>
-                                      apply stock ICC profile (colord or denialctl)
+                                      apply stock ICC profile (kde, colord, or denialctl)
   eyecare <off|low|medium|high|custom <4000..7000>>
-                                      GNOME Night Light or Denial stock eyeCare LUT
+                                      KDE/GNOME Night Light or Denial stock eyeCare LUT
+                                      (KDE Night Light caps at 6500 K)
   paper <off|color|bw>                stock PaperMode .cube LUT (Denial desktop LUT)
   cabc <off|ui|still|moving>          set NT36523 panel CABC mode (needs patch 0029)
   hdr <on [WHITE]|on-pq [WHITE]|off|status>
-                                      switch SDR/HDR (GNOME bt2100 or Denial srgb/bt2020)
+                                      switch SDR/HDR (KDE kscreen-doctor, GNOME bt2100, or Denial)
   apply [--if-unset] [--wait SECONDS] apply saved mode (default: original)
 EOF
     exit 2
@@ -51,8 +52,6 @@ detect_panel() {
         esac
     fi
     local f compat
-    # Fast path on live hardware: MIPI DSI device of_node/compatible works
-    # even where /proc/device-tree is a symlink.
     # shellcheck disable=SC2086
     for f in $DSI_OF_GLOB; do
         [ -r "$f" ] || continue
@@ -61,7 +60,6 @@ detect_panel() {
             return 0
         fi
     done
-    # Fallback: traverse $DT_ROOT/ (trailing slash follows symlink).
     if [ -d "$DT_ROOT/" ]; then
         while IFS= read -r -d '' f; do
             compat=$(tr '\0' '\n' < "$f" 2>/dev/null || true)
@@ -74,10 +72,25 @@ detect_panel() {
     return 1
 }
 
+is_kde_session() {
+    local de="${XDG_CURRENT_DESKTOP:-} ${XDG_SESSION_DESKTOP:-} ${DESKTOP_SESSION:-}"
+    case "${de,,}" in
+        *kde*|*plasma*) return 0 ;;
+    esac
+    if [ -n "${KDE_FULL_SESSION:-}" ] || [ -n "${KDE_SESSION_VERSION:-}" ]; then
+        return 0
+    fi
+    return 1
+}
+
 detect_backend() {
     case "$BACKEND_OVERRIDE" in
-        denial|colord)
+        kde|denial|colord)
             printf '%s\n' "$BACKEND_OVERRIDE"
+            return 0
+            ;;
+        gnome)
+            printf 'colord\n'
             return 0
             ;;
         auto)
@@ -85,14 +98,109 @@ detect_backend() {
                 printf 'denial\n'
                 return 0
             fi
+            if command -v kscreen-doctor >/dev/null 2>&1; then
+                if is_kde_session || kscreen-doctor -o >/dev/null 2>&1; then
+                    printf 'kde\n'
+                    return 0
+                fi
+            fi
             printf 'colord\n'
             return 0
             ;;
         *)
-            echo "error: invalid ELISH_DISPLAY_BACKEND '$BACKEND_OVERRIDE' (expected auto|denial|colord)" >&2
+            echo "error: invalid ELISH_DISPLAY_BACKEND '$BACKEND_OVERRIDE' (expected auto|kde|denial|colord)" >&2
             return 1
             ;;
     esac
+}
+
+kscreen_output_block() {
+    local connector=${1:-$CONNECTOR}
+    kscreen-doctor -o 2>/dev/null \
+        | sed -E 's/\x1B\[[0-9;]*[[:alpha:]]//g' \
+        | awk -v out="$connector" '
+            /^Output:/ {
+                len = length(out)
+                in_target = (index($3, out) == 1 && (length($3) == len || substr($3, len + 1, 1) == "-"))
+            }
+            in_target { print }
+        '
+}
+
+kde_find_kwriteconfig() {
+    if command -v kwriteconfig6 >/dev/null 2>&1; then
+        printf 'kwriteconfig6\n'
+    elif command -v kwriteconfig5 >/dev/null 2>&1; then
+        printf 'kwriteconfig5\n'
+    else
+        return 1
+    fi
+}
+
+kde_find_kreadconfig() {
+    if command -v kreadconfig6 >/dev/null 2>&1; then
+        printf 'kreadconfig6\n'
+    elif command -v kreadconfig5 >/dev/null 2>&1; then
+        printf 'kreadconfig5\n'
+    else
+        return 1
+    fi
+}
+
+kde_reconfigure_kwin() {
+    if command -v qdbus6 >/dev/null 2>&1; then
+        qdbus6 org.kde.KWin /KWin org.kde.KWin.reconfigure >/dev/null 2>&1 && return 0
+    fi
+    if [ -x /usr/lib/qt6/bin/qdbus ]; then
+        /usr/lib/qt6/bin/qdbus org.kde.KWin /KWin org.kde.KWin.reconfigure >/dev/null 2>&1 && return 0
+    fi
+    if command -v qdbus >/dev/null 2>&1; then
+        qdbus org.kde.KWin /KWin org.kde.KWin.reconfigure >/dev/null 2>&1 && return 0
+    fi
+    if command -v busctl >/dev/null 2>&1; then
+        busctl --user call org.kde.KWin /KWin org.kde.KWin reconfigure >/dev/null 2>&1 && return 0
+    fi
+    return 1
+}
+
+kde_set_night_light() {
+    local enabled=$1 temp=${2:-}
+    local kw
+    kw=$(kde_find_kwriteconfig) || {
+        echo "error: kwriteconfig6 (or kwriteconfig5) not found; install libkf6config-bin" >&2
+        return 1
+    }
+    local notify_args=()
+    if "$kw" --help 2>&1 | grep -q -- '--notify'; then
+        notify_args=(--notify)
+    fi
+    if [ "$enabled" = "false" ]; then
+        "$kw" "${notify_args[@]}" --file kwinrc --group NightColor --key Active --type bool false
+        kde_reconfigure_kwin || true
+        return 0
+    fi
+    "$kw" "${notify_args[@]}" --file kwinrc --group NightColor --key Mode Constant
+    "$kw" "${notify_args[@]}" --file kwinrc --group NightColor --key NightTemperature --type int "$temp"
+    "$kw" "${notify_args[@]}" --file kwinrc --group NightColor --key Active --type bool true
+    kde_reconfigure_kwin || true
+}
+
+kde_get_night_light() {
+    local kr nl_en="false" nl_temp="4700"
+    if kr=$(kde_find_kreadconfig 2>/dev/null); then
+        nl_en=$("$kr" --file kwinrc --group NightColor --key Active --default false 2>/dev/null || printf 'false')
+        nl_temp=$("$kr" --file kwinrc --group NightColor --key NightTemperature --default 4700 2>/dev/null || printf '4700')
+        nl_en=${nl_en,,}
+        case "$nl_en" in
+            true|false) ;;
+            *) nl_en="false" ;;
+        esac
+        [[ "$nl_temp" =~ ^[0-9]+$ ]] || nl_temp="4700"
+    else
+        nl_en="unknown"
+        nl_temp="unknown"
+    fi
+    printf 'night_light: enabled=%s temperature=%s\n' "$nl_en" "$nl_temp"
 }
 
 find_cabc_node() {
@@ -142,25 +250,41 @@ find_display_device() {
 backend_ready() {
     local backend
     backend=$(detect_backend) || return 1
-    if [ "$backend" = "denial" ]; then
-        command -v denialctl >/dev/null 2>&1 && denialctl color >/dev/null 2>&1
-    else
-        command -v colormgr >/dev/null 2>&1 && find_display_device >/dev/null 2>&1
-    fi
+    case "$backend" in
+        denial)
+            command -v denialctl >/dev/null 2>&1 && denialctl color >/dev/null 2>&1
+            ;;
+        kde)
+            command -v kscreen-doctor >/dev/null 2>&1 && [ -n "$(kscreen_output_block "$CONNECTOR")" ]
+            ;;
+        *)
+            command -v colormgr >/dev/null 2>&1 && find_display_device >/dev/null 2>&1
+            ;;
+    esac
 }
 
 backend_has_profile() {
     local backend
     backend=$(detect_backend) || return 1
-    if [ "$backend" = "denial" ]; then
-        local line
-        line=$(denialctl color icc 2>/dev/null | grep -E "ICC: ${CONNECTOR} " | head -n 1 || true)
-        [ -n "$line" ] && [[ "$line" != *" none" ]]
-    else
-        local out
-        out=$(colormgr get-devices-by-kind display 2>/dev/null || true)
-        printf '%s\n' "$out" | grep -qE '^Profile '
-    fi
+    case "$backend" in
+        denial)
+            local line
+            line=$(denialctl color icc 2>/dev/null | grep -E "ICC: ${CONNECTOR} " | head -n 1 || true)
+            [ -n "$line" ] && [[ "$line" != *" none" ]]
+            ;;
+        kde)
+            local block src prof
+            block=$(kscreen_output_block "$CONNECTOR")
+            src=$(printf '%s\n' "$block" | sed -n 's/^[[:space:]]*Color profile source:[[:space:]]*//p' | head -n 1)
+            prof=$(printf '%s\n' "$block" | sed -n 's/^[[:space:]]*ICC profile:[[:space:]]*//p' | head -n 1)
+            [ "${src,,}" = "icc" ] && [ -n "$prof" ] && [ "${prof,,}" != "none" ]
+            ;;
+        *)
+            local out
+            out=$(colormgr get-devices-by-kind display 2>/dev/null || true)
+            printf '%s\n' "$out" | grep -qE '^Profile '
+            ;;
+    esac
 }
 
 set_conf_key() {
@@ -183,32 +307,20 @@ get_conf_key() {
     fi
 }
 
-save_mode() {
-    set_conf_key MODE "$1"
-}
+save_mode() { set_conf_key MODE "$1"; }
 
 load_mode() {
     local m
     m=$(get_conf_key MODE)
-    if [ -n "$m" ]; then
-        printf '%s\n' "$m"
-        return 0
-    fi
-    printf 'original\n'
+    [ -n "$m" ] && printf '%s\n' "$m" || printf 'original\n'
 }
 
-save_cabc() {
-    set_conf_key CABC "$1"
-}
+save_cabc() { set_conf_key CABC "$1"; }
 
 load_cabc() {
     local c
     c=$(get_conf_key CABC)
-    if [ -n "$c" ]; then
-        printf '%s\n' "$c"
-        return 0
-    fi
-    printf 'ui\n'
+    [ -n "$c" ] && printf '%s\n' "$c" || printf 'ui\n'
 }
 
 mode_to_stem() {
@@ -268,6 +380,33 @@ cmd_mode() {
 
     local backend
     backend=$(detect_backend)
+
+    if [ "$backend" = "kde" ]; then
+        if ! command -v kscreen-doctor >/dev/null 2>&1; then
+            echo "error: kscreen-doctor not found (install libkscreen-bin)" >&2
+            return 1
+        fi
+        if [ "$req" = "off" ]; then
+            if ! kscreen-doctor "output.${CONNECTOR}.iccprofile." "output.${CONNECTOR}.colorProfileSource.EDID" >/dev/null 2>&1; then
+                kscreen-doctor "output.${CONNECTOR}.iccprofile." "output.${CONNECTOR}.colorProfileSource.sRGB"
+            fi
+            save_mode off
+            printf 'mode: off (backend=kde output=%s)\n' "$CONNECTOR"
+            return 0
+        fi
+        local stem panel icc_path
+        stem=$(mode_to_stem "$req") || {
+            echo "error: unknown mode '$req' (expected original|vivid|p3|warm|cold|off)" >&2
+            return 2
+        }
+        panel=$(detect_panel)
+        icc_path=$(ensure_icc_file "$panel" "$stem")
+        kscreen-doctor "output.${CONNECTOR}.iccprofile.${icc_path}" "output.${CONNECTOR}.colorProfileSource.ICC"
+        save_mode "$req"
+        printf 'mode: %s (backend=kde panel=%s output=%s file=%s)\n' \
+            "$req" "$panel" "$CONNECTOR" "$icc_path"
+        return 0
+    fi
 
     if [ "$backend" = "denial" ]; then
         if [ "$req" = "off" ]; then
@@ -362,6 +501,9 @@ cmd_eyecare() {
             if [ "$backend" = "denial" ]; then
                 denialctl color lut clear
                 printf 'eyecare: off (backend=denial)\n'
+            elif [ "$backend" = "kde" ]; then
+                kde_set_night_light false
+                printf 'eyecare: off (backend=kde)\n'
             else
                 gsettings set "$schema" night-light-enabled false
                 printf 'eyecare: off\n'
@@ -383,6 +525,15 @@ cmd_eyecare() {
             return 2
             ;;
     esac
+    if [ "$backend" = "kde" ]; then
+        if [ "$temp" -gt 6500 ]; then
+            echo "note: KDE Night Light supports up to 6500 K; clamping $temp K -> 6500 K" >&2
+            temp=6500
+        fi
+        kde_set_night_light true "$temp"
+        printf 'eyecare: %s (%s K, backend=kde)\n' "$level" "$temp"
+        return 0
+    fi
     if [ "$backend" = "denial" ]; then
         local lut_name="elish-eyecare-medium.cube"
         case "$level" in
@@ -419,7 +570,7 @@ cmd_paper() {
     local backend
     backend=$(detect_backend)
     if [ "$backend" != "denial" ]; then
-        echo "error: paper 3D LUT mode requires Denial desktop LUT backend (on GNOME, use eyecare/Night Light)" >&2
+        echo "error: paper 3D LUT mode requires Denial desktop LUT backend (on KDE/GNOME, use eyecare/Night Light)" >&2
         return 1
     fi
     case "$mode" in
@@ -455,7 +606,7 @@ cmd_cabc() {
         return 1
     fi
     if [ ! -w "$node" ]; then
-        echo "error: $node is not writable (run as root or add udev rule)" >&2
+        echo "error: $node is not writable (run as root or ensure user is in video group)" >&2
         return 1
     fi
     printf '%s\n' "$mode" > "$node"
@@ -481,25 +632,40 @@ cmd_hdr() {
     local hdr_backend="${ELISH_HDR_BACKEND:-auto}"
     local connector="${ELISH_HDR_CONNECTOR:-$CONNECTOR}"
     case "$hdr_backend" in
-        gnome|denial) ;;
+        kde|gnome|denial) ;;
         auto)
             if [ "$BACKEND_OVERRIDE" = "denial" ]; then
                 hdr_backend=denial
-            elif [ "$BACKEND_OVERRIDE" = "colord" ]; then
+            elif [ "$BACKEND_OVERRIDE" = "kde" ]; then
+                hdr_backend=kde
+            elif [ "$BACKEND_OVERRIDE" = "colord" ] || [ "$BACKEND_OVERRIDE" = "gnome" ]; then
                 hdr_backend=gnome
             elif command -v denialctl >/dev/null 2>&1 && denialctl color >/dev/null 2>&1; then
                 hdr_backend=denial
+            elif command -v kscreen-doctor >/dev/null 2>&1 && (is_kde_session || kscreen-doctor -o >/dev/null 2>&1); then
+                hdr_backend=kde
             else
                 hdr_backend=gnome
             fi
             ;;
         *)
-            echo "error: invalid ELISH_HDR_BACKEND '$hdr_backend' (expected auto|gnome|denial)" >&2
+            echo "error: invalid ELISH_HDR_BACKEND '$hdr_backend' (expected auto|kde|gnome|denial)" >&2
             return 1
             ;;
     esac
 
     case "$hdr_backend:$sub" in
+        kde:on|kde:on-pq)
+            kscreen-doctor "output.${connector}.hdr.enable" "output.${connector}.wcg.enable"
+            ;;
+        kde:off)
+            kscreen-doctor "output.${connector}.hdr.disable" "output.${connector}.wcg.disable"
+            ;;
+        kde:status)
+            kscreen_output_block "$connector" \
+                | grep -E '^[[:space:]]*(HDR|Wide Color Gamut|SDR brightness|Peak brightness|ICC profile|Color profile source):' \
+                | sed 's/^[[:space:]]*//'
+            ;;
         denial:on)
             local white=${2:-203}
             denialctl color hdr "$connector" on "$white" srgb
@@ -590,6 +756,11 @@ cmd_status() {
     if [ "$backend" = "denial" ] && command -v denialctl >/dev/null 2>&1; then
         printf 'denial:\n'
         denialctl color 2>/dev/null | sed 's/^/  /' || true
+    elif [ "$backend" = "kde" ] && command -v kscreen-doctor >/dev/null 2>&1; then
+        printf 'kscreen:\n'
+        kscreen_output_block "$CONNECTOR" \
+            | grep -E '^(Output:|[[:space:]]*(HDR|Wide Color Gamut|ICC profile|Color profile source):)' \
+            | sed 's/^[[:space:]]*/  /' || true
     elif command -v colormgr >/dev/null 2>&1; then
         local dev_id
         if dev_id=$(find_display_device 2>/dev/null); then
@@ -604,7 +775,9 @@ cmd_status() {
         printf 'colord_device: colormgr not installed\n'
     fi
 
-    if command -v gsettings >/dev/null 2>&1; then
+    if [ "$backend" = "kde" ]; then
+        kde_get_night_light
+    elif command -v gsettings >/dev/null 2>&1; then
         local nl_en nl_temp
         nl_en=$(gsettings get org.gnome.settings-daemon.plugins.color night-light-enabled 2>/dev/null || printf 'unknown')
         nl_temp=$(gsettings get org.gnome.settings-daemon.plugins.color night-light-temperature 2>/dev/null || printf 'unknown')

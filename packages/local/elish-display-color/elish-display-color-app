@@ -1,10 +1,10 @@
 #!/usr/bin/python3
 """Display Color: GTK4/Libadwaita controller for elish-display-color.
 
-Controls stock HyperOS 1 ICC color calibration modes, HDR (BT.2100 PQ with
-500 cd/m^2 P3 hardware tone-mapping on GNOME, or sRGB tone-mapping on Denial),
-Eye Care / Night Light (4000-7000 K), NT36523 panel CABC, and Denial PaperMode
-via the elish-display-color CLI.
+Controls stock HyperOS 1 ICC color calibration modes, HDR (KDE KScreen HDR+WCG,
+GNOME BT.2100 PQ, or Denial sRGB tone-mapping), Eye Care / Night Light
+(4000-7000 K; capped at 6500 K on KDE), NT36523 panel CABC, and Denial
+PaperMode via the elish-display-color CLI.
 
 The interface follows the session language (Chinese or English) and accepts
 ELISH_DISPLAY_COLOR_LANG=zh|en as an explicit override.
@@ -24,6 +24,7 @@ APP_ID = "org.elish.DisplayColor"
 CLI_BIN = os.environ.get("ELISH_DISPLAY_CLI", "elish-display-color")
 TEMP_MIN = 4000
 TEMP_MAX = 7000
+KDE_TEMP_MAX = 6500
 
 COLOR_MODES = ("original", "vivid", "p3", "warm", "cold", "off")
 EYECARE_PRESETS = ("low", "medium", "high", "custom")
@@ -69,6 +70,7 @@ TRANSLATIONS = {
         "Unknown": "未知",
         "Active Backend": "当前后端",
         "GNOME (colord + Night Light)": "GNOME（colord + 夜览）",
+        "KDE Plasma (KScreen + Night Light)": "KDE Plasma（KScreen + 夜间颜色）",
         "Denial (denialctl)": "Denial（denialctl）",
         "Color Mode": "色彩模式",
         "Factory HyperOS 1 ICC profiles matched to your panel vendor.": "根据屏幕厂商自动匹配澎湃 OS 1 原厂 ICC 校色配置。",
@@ -83,15 +85,17 @@ TRANSLATIONS = {
         "Cold": "冷色",
         "Stock vivid gamut with cool white-point ratio (230/222/255)": "原厂生动色域叠加冷色白点比例 (230/222/255)",
         "Off (uncalibrated)": "关闭校色",
-        "Disable display color profile on DSI-1": "关闭 DSI-1 上的 ICC 校色配置",
+        "Disable custom display color profile on DSI-1": "关闭 DSI-1 上的自定义 ICC 校色配置",
         "HDR": "HDR 显示",
         "HDR Mode (BT.2100 PQ)": "HDR 模式（BT.2100 PQ）",
+        "KDE: KScreen HDR + Wide Color Gamut (WCG)": "KDE：KScreen HDR 与广色域（WCG）",
         "GNOME: hardware 500 cd/m² P3 tone-map (hdr_curve=4)": "GNOME：硬件 500 cd/m² P3 色调映射（hdr_curve=4）",
         "Denial: sRGB tone-mapped HDR output (203 nit white)": "Denial：sRGB 色调映射 HDR 输出（203 nit 白点）",
         "Eye Care / Night Light": "护眼模式 / 夜览",
         "Warm color temperature range matches stock eyeCare (4000–7000 K).": "色温范围与原厂 eyeCare 一致（4000–7000 K）。",
+        "Warm color temperature range matches stock eyeCare (4000–6500 K on KDE).": "色温范围与原厂 eyeCare 一致（KDE 下为 4000–6500 K）。",
         "Enable Eye Care": "启用护眼模式",
-        "GNOME Night Light or Denial stock eyeCare 3D LUT": "GNOME 夜览或 Denial 原厂 eyeCare 3D LUT",
+        "KDE/GNOME Night Light or Denial stock eyeCare 3D LUT": "KDE/GNOME 夜间颜色或 Denial 原厂 eyeCare 3D LUT",
         "Preset": "预设强度",
         "Low (5500 K)": "低 (5500 K)",
         "Medium (4700 K)": "中 (4700 K)",
@@ -124,8 +128,8 @@ def tr(text: str) -> str:
     return TRANSLATIONS.get(LANGUAGE, {}).get(text, text)
 
 
-def normalize_temp(val: int | float) -> int:
-    return max(TEMP_MIN, min(TEMP_MAX, int(round(val))))
+def normalize_temp(val: int | float, max_temp: int = TEMP_MAX) -> int:
+    return max(TEMP_MIN, min(max_temp, int(round(val))))
 
 
 def temp_to_eyecare_preset(temp: int) -> str:
@@ -162,6 +166,8 @@ def parse_status_output(text: str) -> dict:
                 re.IGNORECASE,
             ):
                 state["hdr_enabled"] = True
+            elif re.search(r"\bHDR:\s*enabled\b", hdr_line, re.IGNORECASE):
+                state["hdr_enabled"] = True
             elif re.search(r"\bHDR:\s+\S+\s+on\b", hdr_line, re.IGNORECASE):
                 state["hdr_enabled"] = True
             continue
@@ -174,7 +180,10 @@ def parse_status_output(text: str) -> dict:
             state["panel"] = val if val in ("boe", "csot") else "unknown"
         elif line.startswith("backend:"):
             val = line.split(":", 1)[1].strip().lower()
-            state["backend"] = "denial" if val == "denial" else "colord"
+            if val in ("denial", "kde", "colord"):
+                state["backend"] = val
+            else:
+                state["backend"] = "colord"
         elif line.startswith("saved_mode:"):
             val = line.split(":", 1)[1].strip().lower()
             if val == "original-srgb":
@@ -309,7 +318,7 @@ def run_gui(argv: list[str]) -> int:
             self.backend_row.add_suffix(self.backend_val)
             info_group.add(self.backend_row)
 
-            # Group 2: Color Mode (radio rows)
+            # Group 2: Color Mode
             mode_group = Adw.PreferencesGroup(
                 title=tr("Color Mode"),
                 description=tr(
@@ -347,7 +356,7 @@ def run_gui(argv: list[str]) -> int:
                 (
                     "off",
                     tr("Off (uncalibrated)"),
-                    tr("Disable display color profile on DSI-1"),
+                    tr("Disable custom display color profile on DSI-1"),
                 ),
             )
             self.mode_buttons: dict[str, Gtk.CheckButton] = {}
@@ -378,20 +387,20 @@ def run_gui(argv: list[str]) -> int:
             hdr_group.add(self.hdr_row)
 
             # Group 4: Eye Care / Night Light
-            eyecare_group = Adw.PreferencesGroup(
+            self.eyecare_group = Adw.PreferencesGroup(
                 title=tr("Eye Care / Night Light"),
                 description=tr(
                     "Warm color temperature range matches stock eyeCare (4000–7000 K)."
                 ),
             )
-            page.add(eyecare_group)
+            page.add(self.eyecare_group)
 
             self.eyecare_switch = Adw.SwitchRow(
                 title=tr("Enable Eye Care"),
-                subtitle=tr("GNOME Night Light or Denial stock eyeCare 3D LUT"),
+                subtitle=tr("KDE/GNOME Night Light or Denial stock eyeCare 3D LUT"),
             )
             self.eyecare_switch.connect("notify::active", self._on_eyecare_toggled)
-            eyecare_group.add(self.eyecare_switch)
+            self.eyecare_group.add(self.eyecare_switch)
 
             preset_labels = Gtk.StringList.new(
                 [
@@ -406,7 +415,7 @@ def run_gui(argv: list[str]) -> int:
                 model=preset_labels,
             )
             self.eyecare_combo.connect("notify::selected", self._on_eyecare_preset)
-            eyecare_group.add(self.eyecare_combo)
+            self.eyecare_group.add(self.eyecare_combo)
 
             temp_row = Adw.ActionRow(title=tr("Color Temperature"))
             self.temp_val = Gtk.Label(label="4700 K")
@@ -428,7 +437,7 @@ def run_gui(argv: list[str]) -> int:
             temp_box.append(self.temp_scale)
             temp_box.append(self.temp_val)
             temp_row.add_suffix(temp_box)
-            eyecare_group.add(temp_row)
+            self.eyecare_group.add(temp_row)
 
             # Group 5: Panel CABC
             cabc_group = Adw.PreferencesGroup(
@@ -469,6 +478,9 @@ def run_gui(argv: list[str]) -> int:
 
             self._refresh_state(show_toast=False)
 
+        def _max_temp(self) -> int:
+            return KDE_TEMP_MAX if self._state["backend"] == "kde" else TEMP_MAX
+
         def _toast(self, message: str) -> None:
             self.toast_overlay.add_toast(Adw.Toast(title=message))
 
@@ -501,16 +513,35 @@ def run_gui(argv: list[str]) -> int:
                 else:
                     self.panel_val.set_label(tr("Unknown"))
 
-                is_denial = self._state["backend"] == "denial"
-                self.backend_val.set_label(
-                    tr("Denial (denialctl)")
-                    if is_denial
-                    else tr("GNOME (colord + Night Light)")
-                )
-                self.hdr_row.set_subtitle(
-                    tr("Denial: sRGB tone-mapped HDR output (203 nit white)")
-                    if is_denial
-                    else tr("GNOME: hardware 500 cd/m² P3 tone-map (hdr_curve=4)")
+                backend = self._state["backend"]
+                is_denial = backend == "denial"
+                is_kde = backend == "kde"
+                if is_denial:
+                    self.backend_val.set_label(tr("Denial (denialctl)"))
+                    self.hdr_row.set_subtitle(
+                        tr("Denial: sRGB tone-mapped HDR output (203 nit white)")
+                    )
+                elif is_kde:
+                    self.backend_val.set_label(
+                        tr("KDE Plasma (KScreen + Night Light)")
+                    )
+                    self.hdr_row.set_subtitle(
+                        tr("KDE: KScreen HDR + Wide Color Gamut (WCG)")
+                    )
+                else:
+                    self.backend_val.set_label(tr("GNOME (colord + Night Light)"))
+                    self.hdr_row.set_subtitle(
+                        tr("GNOME: hardware 500 cd/m² P3 tone-map (hdr_curve=4)")
+                    )
+
+                self.eyecare_group.set_description(
+                    tr(
+                        "Warm color temperature range matches stock eyeCare (4000–6500 K on KDE)."
+                    )
+                    if is_kde
+                    else tr(
+                        "Warm color temperature range matches stock eyeCare (4000–7000 K)."
+                    )
                 )
                 self.paper_group.set_visible(is_denial)
 
@@ -520,9 +551,11 @@ def run_gui(argv: list[str]) -> int:
 
                 self.hdr_row.set_active(bool(self._state["hdr_enabled"]))
 
+                max_temp = self._max_temp()
                 nl_en = bool(self._state["night_light_enabled"])
-                nl_temp = normalize_temp(self._state["night_light_temp"])
+                nl_temp = normalize_temp(self._state["night_light_temp"], max_temp)
                 self.eyecare_switch.set_active(nl_en)
+                self.temp_scale.set_range(TEMP_MIN, max_temp)
                 self.temp_scale.set_value(nl_temp)
                 self.temp_val.set_label(f"{nl_temp} K")
                 preset = temp_to_eyecare_preset(nl_temp)
@@ -591,7 +624,7 @@ def run_gui(argv: list[str]) -> int:
             self.eyecare_combo.set_sensitive(enabled)
             self.temp_scale.set_sensitive(enabled)
             if enabled:
-                temp = normalize_temp(self.temp_scale.get_value())
+                temp = normalize_temp(self.temp_scale.get_value(), self._max_temp())
                 preset = temp_to_eyecare_preset(temp)
                 cmd = (
                     build_cli_cmd("eyecare", preset)
@@ -623,7 +656,7 @@ def run_gui(argv: list[str]) -> int:
                 self._state["night_light_temp"] = temp
 
         def _on_temp_changed(self, scale: Gtk.Scale) -> None:
-            temp = normalize_temp(scale.get_value())
+            temp = normalize_temp(scale.get_value(), self._max_temp())
             self.temp_val.set_label(f"{temp} K")
             if self._updating_ui or not self.eyecare_switch.get_active():
                 return
