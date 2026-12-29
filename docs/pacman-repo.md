@@ -13,8 +13,8 @@ The repository publishes twenty-one packages:
 
 | Package | Source | Notes |
 |---|---|---|
-| `linux-elish` | `packages/local/linux-elish` | `7.3.8-29` kernel (`0001`–`0036`, incl. `sc8551_cp_manager` `.shutdown` hook, B-229, and `nt36523_ts` shutdown `event_wq` UAF fix, B-230 — both **device-verified CSOT 2026-12-29**), modules, DTBs, EFI-stub `vmlinuz`; owns `/boot/vmlinuz-linux-elish` through the boot-kernel hook (B-195) |
-| `linux-elish-headers` | `packages/local/linux-elish` | `7.3.8-29` aarch64 headers and Kbuild helpers |
+| `linux-elish` | `packages/local/linux-elish` | `7.3.8-30` kernel (`0001`–`0037`, incl. `sc8551_cp_manager` `.shutdown` hook, B-229, `nt36523_ts` shutdown `event_wq` UAF fix, B-230, and `ov13b10` power-on reset/retry fix, B-231 — all **device-verified CSOT 2026-12-29**; `7.3.8-30` local, pending CI publish), modules, DTBs, EFI-stub `vmlinuz`; owns `/boot/vmlinuz-linux-elish` through the boot-kernel hook (B-195) |
+| `linux-elish-headers` | `packages/local/linux-elish` | `7.3.8-30` aarch64 headers and Kbuild helpers |
 | `libssc` | `packages/local/libssc` | Qualcomm sensor library with error-propagation fix |
 | `iio-sensor-proxy` | `packages/local/iio-sensor-proxy` | sensor daemon with claim-race fix |
 | `libgtop` | `packages/local/libgtop` | arm64 CPU model name fix for the GNOME About page |
@@ -446,8 +446,9 @@ stale dtbs baseline `max-temp-decidegrees` entries; see
 [rebuild.md](rebuild.md) and [findings/kernel.md](findings/kernel.md).
 
 An on-device `pacman -Sy`/install from that Release has not been executed and
-the tablet was not modified. ThinLTO kernel device verification is pending a
-fresh full-flash test ([decisions.md](decisions.md), D-023).
+the tablet was not modified. ThinLTO kernel fresh full-flash verification
+subsequently passed on CSOT on 2026-12-29 (`linux-elish 7.3.8-29`,
+`build-full-image` run `52511087652`; [decisions.md](decisions.md), D-023).
 
 On 2026-12-20 the local pipeline was extended to the thirteen-package set
 (kernel 7.3.8-15 with four DTBs, plus the fingerprint and audio volume-curve
@@ -475,8 +476,15 @@ and the rerun is pending.
 
 The repository set subsequently expanded to twenty-one packages (adding
 `elish-display-color`, `libcamera`, `libcamera-ipa`, `elish-camera-bridge`,
-`elish-camera` and `elish-system-tweaks`). Local updates on 2026-12-29: `elish-camera-bridge` `1.0.0-4` (B-226),
-`elish-system-tweaks` `1.0.0-3` (B-228) and `linux-elish`/`linux-elish-headers`
-`7.3.8-29` (`0035`/B-229 + `0036`/B-230) are device-verified on CSOT (2026-12-29); deterministic
-`fetch_git_archive` pinning (B-227) is host-verified. CI publication for all
-four is pending.
+`elish-camera` and `elish-system-tweaks`). Commit `a561b29` (2026-12-29) passed
+all three workflows: `ci` (`52511049912`), `publish-pacman` (`52511049869`,
+`pacman-latest` `generated_utc=20261229`, `signed=yes`, 21 signed packages /
+51 assets, incl. `linux-elish`/`linux-elish-headers 7.3.8-29`,
+`elish-camera-bridge 1.0.0-4`, and `elish-system-tweaks 1.0.0-3`), and
+`build-full-image` (`52511087652`, fresh full-flash verified on CSOT on
+2026-12-29 with 2 consecutive warm reboots; see
+[device-verification.md](device-verification.md)). Deterministic
+`fetch_git_archive` pinning (B-227) is host-verified. Local follow-up:
+`linux-elish`/`linux-elish-headers 7.3.8-30` (`0037`/B-231, `ov13b10`
+power-on reset & probe retry) is device-verified on CSOT across 3 consecutive
+reboots (2026-12-29); CI publication is pending.

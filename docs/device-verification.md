@@ -1359,6 +1359,79 @@ and `elish-pcie-aspm.conf`:
   long-duration Daily Mode `s2idle` residency remains unmeasured. BOE 60 Hz
   timing is host-verified only.
 
+## 2026-12-29 — Fresh full-flash acceptance (CI build `20261229`, `linux-elish 7.3.8-29`, CSOT)
+
+Clean full reflash of the CI-built `20261229` release (commit `a561b29`) on a
+CSOT unit (`<device-ip>`, Standard Daily Mode, GNOME 51.2 on Wayland).
+
+- **CI provenance:** `ci` run `52511049912`, `publish-pacman` run
+  `52511049869` (`pacman-latest`, `generated_utc=20261229`, `signed=yes`, 21
+  signed packages / 51 assets), and `build-full-image` run `52511087652`
+  (`build-boot` `21m37s` + `build-rootfs-and-image` `10m47s`).
+- **Flash (`output/20261229/FLASH-LOG`):** `scripts/flash-elish.sh
+  --release-dir output/20261229 --panel csot --execute` (0 erases, slot `b`):
+  - `boot_b`: `u-boot.img` (`679936` B, SHA-256
+    `6df1950d4412cbbbb49789aa66f49dae953f48c1b0640743719d177e1da88d24`)
+  - `esp`: `esp-csot.img` (`402653184` B, SHA-256
+    `ef2274d0fcc8dfc76c549969865ea3fea86e5e9f22f684a9d3459bf357bff741`)
+  - `linux`: `linux-rootfs-f2fs.img` (`8589934592` B, SHA-256
+    `44edce5266d511bb54da620aa502dfb080abd2a7aa37b59880c369e84eb162f4`)
+- **Boot, kernel, and first-boot resize:**
+  - `Linux elish 7.3.8 #1 SMP PREEMPT Tue Dec 29 11:46:47 UTC 2026 aarch64`
+    (`linux-elish 7.3.8-29`, ThinLTO, entry `arch-elish-csot.conf`).
+  - `/boot/vmlinuz-linux-elish` == `/usr/lib/modules/7.3.8/vmlinuz` ==
+    `output/20261229/kernel/Image`
+    (`0fc2c4eed11d38930ee1707ea58079b77ede8267a04c21212b6a48e1969731ac`).
+  - First-boot f2fs resize grew `/` (`/dev/sda36`) to `196G` (`7.4G` used,
+    `4%`); `/boot` (`/dev/sda35`) `384M` FAT32; `/var/log` `tmpfs` (`log2ram`,
+    `256M`).
+  - `0 loaded units listed`, `fstrim.timer` `masked`,
+    `elish-pacman-keyring.service` completed with `.elish-initialized`,
+    `/sys/fs/pstore` empty.
+- **Packages and runtime state:**
+  - All 19 default local packages aligned (`linux-elish 7.3.8-29`,
+    `linux-elish-headers 7.3.8-29`, `elish-camera-bridge 1.0.0-4`,
+    `elish-system-tweaks 1.0.0-3`, `elish-charge-control 1.0.0-2`,
+    `elish-display-color 1.0.0-5`, `elish-airoha-gnss 1.0.0-3`,
+    `elish-camera 1.0.0-2`, `elish-speaker-compressor 0.1.0-1`,
+    `libcamera`/`libcamera-ipa 0.7.2-9`, `libfprint 1.94.100-18`,
+    `libssc 0.4.4-5`, `iio-sensor-proxy 3.9-3`, `libgtop 2.41.4-2`,
+    `qsee-supplicant 0.1.1-1`, `pipewire-pulse 1:1.6.12-4`,
+    `wireplumber 0.5.21-3`, `libpulse 17.0+r134+g77d25a1e6-5`).
+  - `pacman -Qkk glycin`: `38 total files, 0 altered files`.
+  - Wayland session (`Type=wayland`, `Active=yes`), OSK `true`,
+    `monitors.xml` 166% scale (`1.6666666269302368`), `gdm`, `NetworkManager`,
+    `bluetooth`, `log2ram`, `elish-charge-control`, `hexagonrpcd-sdsp`,
+    `elish-bt-mac.timer`, `elish-bt-autoconnect.timer`, `wlp-mac.timer`, and
+    user units `elish-camera-bridge`, `elish-autorotate`, `pipewire`,
+    `wireplumber` all `active`.
+  - `/etc/bluetooth/main.conf` `[LE]` populated by `elish-bt-le-latency`
+    (`MinConnectionInterval=6`, `MaxConnectionInterval=9`,
+    `ConnectionLatency=0`, `ConnectionSupervisionTimeout=300`); PCIe ASPM
+    `[powersupersave]`; Wi-Fi and BT enumerated with derived addresses; ALSA
+    playback/capture `MultiMedia1`/`MultiMedia2` present;
+    `sudo elish-charge-control --status` reported `kernel_available: true`,
+    `error: ""`; `kallsyms` confirmed `sc8551_cpm_remove` /
+    `sc8551_cpm_shutdown`.
+- **Live feature checks:**
+  - `B-228` (`elish-glycin-jxl`): permissions `755` / `644`, no `timeout`;
+    `RUST_LOG=glycin=debug` confirmed
+    `/usr/local/share/glycin-loaders/2+/conf.d/glycin-jxl.conf` loaded and
+    spawned `/usr/lib/elish/elish-glycin-jxl` inside `bwrap`+`--seccomp`,
+    decoding `adwaita-d.jxl` (`4096x4096`) in `6.19s`.
+  - `B-226` (`elish-camera-bridge 1.0.0-4`): `--self-test` passed; live
+    sequential and overlapping front (`video20`) and rear (`video21`) capture
+    returned `rc=0`; idle `vreg_l4p`/`vreg_l5p`/`vreg_l7p` all returned to
+    `use_count=0`.
+- **Consecutive warm reboots (2/2 PASS, `B-229` + `B-230` + ThinLTO):**
+  - `boot_id` rotated `1c3bd43e-…` → `395a686c-…` → `e3fe5c44-…`.
+  - Both boots returned with `0 loaded units listed`, `/sys/fs/pstore` empty,
+    `nt36523_ts` loaded (`PID=5961`), `sc8551-cp-manager` ready, Wayland session
+    active, and all system/user services `active`.
+- **Evidence limits:** CSOT unit only (BOE untested on hardware); verified in
+  Standard Daily Mode (a separate fresh-flash Debug Mode boot on `7.3.8-29` was
+  not re-run).
+
 ## Still uncovered
 
 - Camera: M2 device checks (2026-12-15) verify both sensors, libcamera
@@ -1375,11 +1448,11 @@ and `elish-pcie-aspm.conf`:
   The post-install warm-reboot black-screen hang (B-205) was fixed by patch
   `0012` on 7.3.8-2 and device-verified on 2026-12-18 with two clean warm
   reboots plus Debug and Daily Mode stress (B-208; see the 2026-12-18
-  section). Fresh full-flash image acceptance of the ThinLTO kernel and
-  Debug Mode remains pending for the current 25-patch, four-DTB set
-  (7.3.8-15; B-210/B-211) as well as for the earlier 16-patch image; the
-  2026-12-18/19 checks were package updates (`linux-elish 7.3.8-8` through
-  `7.3.8-13` on 2026-12-19). See `docs/camera-bringup.md` sections 7-10.
+  section). Standard Daily Mode fresh full-flash acceptance of the ThinLTO
+  kernel (`linux-elish 7.3.8-29`, CI build `20261229`) passed on CSOT on
+  2026-12-29 (see the 2026-12-29 section above); BOE panel testing and a
+  separate fresh-flash Debug Mode boot check on `7.3.8-29` remain uncovered.
+  See `docs/camera-bringup.md` sections 7-10.
 - Full acoustic metrics (noise floor, full duplex). Charge power/temperature
   rise is now measured for 7.3.8-8 (see the 2026-12-19 7.3.8-8 section);
   natural plugged discharge below 75 % topoff re-arm remains unmeasured.

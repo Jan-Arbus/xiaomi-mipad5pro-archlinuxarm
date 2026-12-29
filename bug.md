@@ -2674,7 +2674,9 @@ workaround had been verified on 7.3.8-17 the same day.
     and `vreg_l7p` (`20-0010-avdd`) all returned to `enable_count=0` with no
     non-WirePlumber device openers. (Initial 3 s check saw `vreg_l4p=1` during
     delayed WirePlumber/regulator close.)
-  - Pending: CI publication to `[elish]` and reporter retest on Chrome 159.
+  - Published to `[elish]` on 2026-12-29 (`publish-pacman` run `52511049869`,
+    `elish-camera-bridge 1.0.0-4`) and fresh full-flash verified on CSOT
+    (`20261229`); reporter retest on Chrome 159 remains pending.
 
 ### B-227 — volatile git-host archive downloads cause `sha256sum` drift and unpinned `SKIP` entries (2026-12-29)
 
@@ -2938,6 +2940,59 @@ workaround had been verified on 7.3.8-17 the same day.
       `d7b6a653-c905-4888-b1db-56ca4e0ef16b`): `Image` SHA-256 matched,
       `0 loaded units listed`, `nt36523_ts` + `panel_prepared` +
       `sc8551-cp-manager` + services `active`, `/sys/fs/pstore` empty.
+
+### B-231 — `ov13b10` probe CCI timeout leaves both cameras unavailable until reboot (2026-12-29)
+
+- **Status:** Device verified 2026-12-29 (CSOT, `linux-elish 7.3.8-30`).
+- Symptom: after the fresh full-flash reboot (`boot_id` `e3fe5c44-…`), neither
+  GNOME Snapshot nor `elish-camera` could open any camera (`cam -l` empty,
+  `wpctl` listed no libcamera video sources).
+- Evidence (`dmesg` on CSOT):
+  - `[    6.236569] at24 20-0051: 8192 byte 24c64 EEPROM, read-only`
+  - `[    6.359788] i2c-qcom-cci ac4f000.cci: master 0 queue 0 timeout`
+  - `[    6.359832] ov13b10 20-0010: failed to find sensor: -5`
+  - `[    6.361000] ov13b10 20-0010: probe with driver ov13b10 failed with error -5`
+  - `[   17.405627] cam_cc-sm8250 ad00000.clock-controller: sync_state() pending due to 20-0010`
+  - `20-0051` EEPROM remained readable on `cci0` and front `ov8856` (`23-0010`)
+    was bound, yet `qcom-camss` V4L2 async registration waits for all endpoints,
+    so the single rear probe failure hid both cameras for the entire boot.
+    Live rebind (`echo 20-0010 > /sys/bus/i2c/drivers/ov13b10/bind`) succeeded
+    immediately (`rc=0`) and restored both cameras in `cam -l`.
+- Root cause (`drivers/media/i2c/ov13b10.c`):
+  - Unlike `ov8856`, `ov13b10_get_pm_resources()` requested `reset-gpios` with
+    `GPIOD_OUT_LOW` (XSHUTDN deasserted for active-low reset) and
+    `ov13b10_power_on()` enabled regulators without asserting reset first.
+    When probed right after `at24` (`20-0051`) toggled the shared
+    `vreg_l1c_1p8` (`DOVDD`) rail on `cci0_i2c0`, the sensor occasionally
+    missed its chip-ID read with a 100 ms CCI timeout and exited probe without
+    retrying.
+- Fix (`linux-elish 7.3.8-30`):
+  - Added `configs/kernel/patches/0037-media-ov13b10-fix-power-on-reset-sequence.patch`
+    (37 patches total, patchset `e71ba8a9c4a0b6e41d1f75da6d211f8ca07ef28c08685de9e7b0a2f92f90d97d`):
+    requests `reset-gpios` as `GPIOD_OUT_HIGH`, asserts reset for 1–2 ms before
+    `regulator_bulk_enable()` and waits 1–2 ms before releasing reset in
+    `ov13b10_power_on()` (asserting reset on bulk-enable error), and retries
+    `ov13b10_identify_module()` up to 3 times with a clean power cycle on
+    transient probe failures (keeping power on for `error_power_off` on the
+    final failure to preserve balanced refcounts).
+  - Bumped `packages/local/linux-elish/PKGBUILD` `pkgrel` `29 -> 30`.
+- Verification (2026-12-29):
+  - Host gates: `checkpatch.pl --strict --no-signoff` (`0 errors, 0 warnings, 0 checks`),
+    `check-kernel-patches.sh --tree` (`37 patches, 0001..0037`, fuzz 0, 50 files),
+    `check-kernel-quality.sh --checkpatch` (`28 finding(s), 28 baselined, 0 new`),
+    `--w1-log` (`1 warning(s), 1 baselined, 0 new`),
+    `build-kernel.sh` (`JOBS=16 KERNEL_W=1`, `787 s`, `Image` SHA-256
+    `0faa8022997502863f6b103897ef1afe55dbc412403a72d404053382a036be28`),
+    `check-kernel-headers.sh --pkg` (`OK`), and
+    `check-package-quality.sh --allow-missing-namcap` (`aarch64` ELF verified).
+  - CSOT device verification (`<device-ip>`): installed `linux-elish` and
+    `linux-elish-headers 7.3.8-30`, `/boot/vmlinuz-linux-elish` matched
+    `0faa8022…`. Passed 3 consecutive reboots (`4151fb36-…`, `249da335-…`,
+    `b5b05624-…`): `0 loaded units listed`, `/sys/fs/pstore` empty, zero
+    `ov13b10`/`cci` timeout or retry messages, both `ov13b10` and `ov8856`
+    present in `cam -l` and `wpctl status` on every boot; live sequential and
+    overlapping captures on `/dev/video20` and `/dev/video21` all returned
+    `rc=0`.
 
 ## Closed records kept for traceability
 
