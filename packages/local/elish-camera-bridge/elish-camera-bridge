@@ -40,6 +40,7 @@ IN_OPEN = 0x00000020
 IN_CLOSE_WRITE = 0x00000008
 IN_CLOSE_NOWRITE = 0x00000010
 IN_CLOSE = IN_CLOSE_WRITE | IN_CLOSE_NOWRITE
+IN_Q_OVERFLOW = 0x00004000
 IN_NONBLOCK = 0x00000800
 IN_CLOEXEC = 0x00080000
 
@@ -49,6 +50,19 @@ DEFAULT_FPS = 30
 START_DEBOUNCE_MS = 150
 STOP_GRACE_MS = 1500
 SAFETY_POLL_MS = 2000
+RETRY_BASE_MS = 500
+RETRY_MAX_MS = 8000
+
+
+def compute_retry_delay_ms(
+    attempt: int,
+    base_ms: int = RETRY_BASE_MS,
+    max_ms: int = RETRY_MAX_MS,
+) -> int:
+    if attempt <= 1:
+        return base_ms
+    shift = min(attempt - 1, 10)
+    return min(max_ms, base_ms << shift)
 
 # Mutter logical monitor transform (0=normal, 1=90, 2=180, 3=270) -> GStreamer videoflip method.
 REAR_TRANSFORM_TO_FLIP: Dict[int, str] = {
@@ -226,27 +240,52 @@ class CameraSlot:
     flip_elem: object = None
     start_timer_id: int = 0
     stop_timer_id: int = 0
+    retry_timer_id: int = 0
+    waiting: bool = False
+    retry_count: int = 0
+    next_retry_at: float = 0.0
     frames: int = 0
     active_since: float = 0.0
     extra: dict = field(default_factory=dict)
 
 
 class CameraBridge:
-    def __init__(self, width: int = DEFAULT_WIDTH, height: int = DEFAULT_HEIGHT, fps: int = DEFAULT_FPS) -> None:
-        import gi
+    def __init__(
+        self,
+        width: int = DEFAULT_WIDTH,
+        height: int = DEFAULT_HEIGHT,
+        fps: int = DEFAULT_FPS,
+        *,
+        glib=None,
+        gst=None,
+        gio=None,
+        opener_counter=None,
+        node_finder=None,
+        clock=None,
+        load_gi: bool = True,
+    ) -> None:
+        if load_gi and (glib is None or gst is None or gio is None):
+            import gi
 
-        gi.require_version("Gst", "1.0")
-        from gi.repository import Gio, GLib, Gst
+            gi.require_version("Gst", "1.0")
+            from gi.repository import Gio, GLib, Gst
 
-        Gst.init(None)
-        self.Gio = Gio
-        self.GLib = GLib
-        self.Gst = Gst
+            Gst.init(None)
+            gio = gio or Gio
+            glib = glib or GLib
+            gst = gst or Gst
+
+        self.Gio = gio
+        self.GLib = glib
+        self.Gst = gst
+        self._count_openers = opener_counter or count_external_openers
+        self._find_camera_node = node_finder or find_pipewire_camera_node
+        self._monotonic = clock or time.monotonic
 
         self.width = width
         self.height = height
         self.fps = fps
-        self.loop = GLib.MainLoop()
+        self.loop = self.GLib.MainLoop() if self.GLib is not None and hasattr(self.GLib, "MainLoop") else None
         self.stopping = False
         self.current_transform = 0
         self.dbus_sub_id = 0
@@ -258,12 +297,12 @@ class CameraBridge:
         ]
         self.wd_to_slot: Dict[int, CameraSlot] = {}
 
-        self.libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+        self.libc = None
         self.inotify_fd = -1
 
     def _query_display_transform(self) -> int:
         # Prefer GNOME Mutter DisplayConfig logical monitor transform.
-        if self.session_bus is not None:
+        if self.session_bus is not None and self.Gio is not None:
             try:
                 res = self.session_bus.call_sync(
                     "org.gnome.Mutter.DisplayConfig",
@@ -290,23 +329,24 @@ class CameraBridge:
                 log.debug("Mutter DisplayConfig query failed: %s", exc)
 
         # Fallback: iio-sensor-proxy accelerometer orientation.
-        try:
-            sys_bus = self.Gio.bus_get_sync(self.Gio.BusType.SYSTEM, None)
-            prop = sys_bus.call_sync(
-                "net.hadess.SensorProxy",
-                "/net/hadess/SensorProxy",
-                "org.freedesktop.DBus.Properties",
-                "Get",
-                self.GLib.Variant("(ss)", ("net.hadess.SensorProxy", "AccelerometerOrientation")),
-                None,
-                self.Gio.DBusCallFlags.NONE,
-                1000,
-                None,
-            )
-            return accel_to_transform(str(prop.unpack()[0]))
-        except Exception as exc:
-            log.debug("SensorProxy query failed: %s", exc)
-        return 0
+        if self.Gio is not None and self.GLib is not None:
+            try:
+                sys_bus = self.Gio.bus_get_sync(self.Gio.BusType.SYSTEM, None)
+                prop = sys_bus.call_sync(
+                    "net.hadess.SensorProxy",
+                    "/net/hadess/SensorProxy",
+                    "org.freedesktop.DBus.Properties",
+                    "Get",
+                    self.GLib.Variant("(ss)", ("net.hadess.SensorProxy", "AccelerometerOrientation")),
+                    None,
+                    self.Gio.DBusCallFlags.NONE,
+                    1000,
+                    None,
+                )
+                return accel_to_transform(str(prop.unpack()[0]))
+            except Exception as exc:
+                log.debug("SensorProxy query failed: %s", exc)
+        return self.current_transform
 
     def _on_monitors_changed(self, *_args) -> None:
         new_transform = self._query_display_transform()
@@ -324,10 +364,10 @@ class CameraBridge:
                     slot.flip_elem.set_property("method", slot_flip_method(slot.name, new_transform))
 
     def _wait_and_open_devices(self, timeout_s: float = 15.0) -> int:
-        deadline = time.monotonic() + timeout_s
+        deadline = self._monotonic() + timeout_s
         opened = 0
         pending = list(self.slots)
-        while pending and time.monotonic() < deadline and not self.stopping:
+        while pending and self._monotonic() < deadline and not self.stopping:
             next_pending = []
             for slot in pending:
                 if not os.path.exists(slot.dev_path):
@@ -356,6 +396,8 @@ class CameraBridge:
         return opened
 
     def _setup_inotify(self) -> None:
+        if self.libc is None:
+            self.libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
         fd = self.libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC)
         if fd < 0:
             err = ctypes.get_errno()
@@ -382,59 +424,235 @@ class CameraBridge:
 
         off = 0
         touched = set()
+        overflow = False
         hdr_size = struct.calcsize("iIII")
         while off + hdr_size <= len(data):
-            wd, _mask, _cookie, name_len = struct.unpack_from("iIII", data, off)
+            wd, mask, _cookie, name_len = struct.unpack_from("iIII", data, off)
             off += hdr_size + name_len
+            if mask & IN_Q_OVERFLOW:
+                overflow = True
             slot = self.wd_to_slot.get(wd)
             if slot is not None:
                 touched.add(slot.name)
 
         for slot in self.slots:
-            if slot.name in touched:
+            if overflow or slot.name in touched:
                 self._evaluate_slot(slot)
         return True
+
+    def _cancel_start_timer(self, slot: CameraSlot) -> None:
+        if slot.start_timer_id:
+            self.GLib.source_remove(slot.start_timer_id)
+            slot.start_timer_id = 0
+
+    def _cancel_stop_timer(self, slot: CameraSlot) -> None:
+        if slot.stop_timer_id:
+            self.GLib.source_remove(slot.stop_timer_id)
+            slot.stop_timer_id = 0
+
+    def _cancel_retry_timer(self, slot: CameraSlot) -> None:
+        if slot.retry_timer_id:
+            self.GLib.source_remove(slot.retry_timer_id)
+            slot.retry_timer_id = 0
+        slot.next_retry_at = 0.0
+
+    def _reset_retry_state(self, slot: CameraSlot) -> None:
+        self._cancel_retry_timer(slot)
+        slot.retry_count = 0
+
+    def _other_active_slot(self, slot: CameraSlot) -> Optional[CameraSlot]:
+        for other in self.slots:
+            if other is not slot and other.pipeline is not None:
+                return other
+        return None
+
+    def _other_slot_has_openers(self, slot: CameraSlot) -> bool:
+        for other in self.slots:
+            if other is not slot and other.fd is not None:
+                if self._count_openers(other.dev_path) > 0:
+                    return True
+        return False
+
+    def _schedule_retry(self, slot: CameraSlot, *, increment: bool = True) -> None:
+        if self.stopping or slot.fd is None or slot.pipeline is not None:
+            return
+        if self._count_openers(slot.dev_path) == 0:
+            slot.waiting = False
+            self._reset_retry_state(slot)
+            return
+        if self._other_active_slot(slot) is not None:
+            slot.waiting = True
+            self._cancel_retry_timer(slot)
+            return
+        if increment:
+            slot.retry_count += 1
+        elif slot.retry_count <= 0:
+            slot.retry_count = 1
+        self._cancel_start_timer(slot)
+        if slot.retry_timer_id:
+            return
+        delay_ms = compute_retry_delay_ms(slot.retry_count)
+        slot.waiting = True
+        slot.next_retry_at = self._monotonic() + (delay_ms / 1000.0)
+        log.warning(
+            "Scheduling %s retry #%d in %dms",
+            slot.name,
+            slot.retry_count,
+            delay_ms,
+        )
+        slot.retry_timer_id = self.GLib.timeout_add(
+            delay_ms, self._retry_timer_cb, slot
+        )
+
+    def _wake_waiting_slots(
+        self,
+        *,
+        exclude: Optional[CameraSlot] = None,
+        reset_backoff: bool = False,
+    ) -> None:
+        if self.stopping:
+            return
+        for other in self.slots:
+            if other is exclude or other.fd is None:
+                continue
+            if reset_backoff:
+                self._reset_retry_state(other)
+            if other.waiting or self._count_openers(other.dev_path) > 0:
+                self._evaluate_slot(other)
 
     def _evaluate_slot(self, slot: CameraSlot) -> None:
         if self.stopping or slot.fd is None:
             return
-        readers = count_external_openers(slot.dev_path)
+        readers = self._count_openers(slot.dev_path)
         if readers > 0:
-            if slot.stop_timer_id:
-                self.GLib.source_remove(slot.stop_timer_id)
-                slot.stop_timer_id = 0
-            if slot.pipeline is None and not slot.start_timer_id:
+            slot.waiting = True
+            self._cancel_stop_timer(slot)
+            if slot.pipeline is not None:
+                return
+
+            # Serialize camera ownership on SM8250 (shared CSIPHY/CSID path):
+            # never launch a second pipeline while another slot is active.
+            other = self._other_active_slot(slot)
+            if other is not None:
+                other_readers = self._count_openers(other.dev_path)
+                if other_readers == 0:
+                    # Fast handoff: stop an idle slot waiting in STOP_GRACE_MS
+                    # immediately so hardware releases during this slot's debounce.
+                    log.info(
+                        "Fast handoff: stopping idle %s (in grace period) for %s",
+                        other.name,
+                        slot.name,
+                    )
+                    self._cancel_stop_timer(other)
+                    other.waiting = False
+                    self._cancel_start_timer(other)
+                    self._reset_retry_state(other)
+                    self._stop_stream(other, failed=False, wake_others=False)
+                    self._reset_retry_state(slot)
+                else:
+                    self._cancel_start_timer(slot)
+                    self._cancel_retry_timer(slot)
+                    log.debug(
+                        "Deferring %s start while %s has %d external opener(s)",
+                        slot.name,
+                        other.name,
+                        other_readers,
+                    )
+                    return
+
+            if slot.start_timer_id or slot.retry_timer_id:
+                return
+            if slot.retry_count > 0:
+                self._schedule_retry(slot, increment=False)
+            else:
                 slot.start_timer_id = self.GLib.timeout_add(
                     START_DEBOUNCE_MS, self._start_timer_cb, slot
                 )
         else:
-            if slot.start_timer_id:
-                self.GLib.source_remove(slot.start_timer_id)
-                slot.start_timer_id = 0
-            if slot.pipeline is not None and not slot.stop_timer_id:
-                slot.stop_timer_id = self.GLib.timeout_add(
-                    STOP_GRACE_MS, self._stop_timer_cb, slot
+            slot.waiting = False
+            self._cancel_start_timer(slot)
+            self._reset_retry_state(slot)
+            if slot.pipeline is not None:
+                if self._other_slot_has_openers(slot):
+                    log.info(
+                        "Fast handoff: stopping %s immediately for waiting slot",
+                        slot.name,
+                    )
+                    self._cancel_stop_timer(slot)
+                    self._stop_stream(slot, failed=False, wake_others=True)
+                elif not slot.stop_timer_id:
+                    slot.stop_timer_id = self.GLib.timeout_add(
+                        STOP_GRACE_MS, self._stop_timer_cb, slot
+                    )
+
+    def _attempt_start(self, slot: CameraSlot) -> None:
+        if self.stopping or slot.fd is None or slot.pipeline is not None:
+            return
+        if self._count_openers(slot.dev_path) == 0:
+            slot.waiting = False
+            self._reset_retry_state(slot)
+            return
+
+        other = self._other_active_slot(slot)
+        if other is not None:
+            other_readers = self._count_openers(other.dev_path)
+            if other_readers == 0:
+                log.info(
+                    "Fast handoff: stopping idle %s before starting %s",
+                    other.name,
+                    slot.name,
                 )
+                self._cancel_stop_timer(other)
+                other.waiting = False
+                self._cancel_start_timer(other)
+                self._reset_retry_state(other)
+                self._stop_stream(other, failed=False, wake_others=False)
+                slot.waiting = True
+                self._reset_retry_state(slot)
+                if not slot.start_timer_id:
+                    slot.start_timer_id = self.GLib.timeout_add(
+                        START_DEBOUNCE_MS, self._start_timer_cb, slot
+                    )
+                return
+            slot.waiting = True
+            log.debug(
+                "Deferring %s start: %s is active (%d opener(s))",
+                slot.name,
+                other.name,
+                other_readers,
+            )
+            return
+
+        self._start_stream(slot)
 
     def _start_timer_cb(self, slot: CameraSlot) -> bool:
         slot.start_timer_id = 0
-        if self.stopping or slot.pipeline is not None:
-            return False
-        if count_external_openers(slot.dev_path) > 0:
-            self._start_stream(slot)
+        self._attempt_start(slot)
+        return False
+
+    def _retry_timer_cb(self, slot: CameraSlot) -> bool:
+        slot.retry_timer_id = 0
+        slot.next_retry_at = 0.0
+        self._attempt_start(slot)
         return False
 
     def _stop_timer_cb(self, slot: CameraSlot) -> bool:
         slot.stop_timer_id = 0
-        if count_external_openers(slot.dev_path) == 0:
-            self._stop_stream(slot)
+        if self._count_openers(slot.dev_path) == 0:
+            self._stop_stream(slot, failed=False, wake_others=True)
         return False
 
     def _safety_poll_cb(self) -> bool:
         if self.stopping:
             return False
         for slot in self.slots:
-            if slot.pipeline is not None:
+            if (
+                slot.pipeline is not None
+                or slot.waiting
+                or slot.retry_count > 0
+                or slot.start_timer_id
+                or slot.retry_timer_id
+            ):
                 self._evaluate_slot(slot)
         return True
 
@@ -449,27 +667,38 @@ class CameraBridge:
         try:
             os.write(slot.fd, mapinfo.data)
             slot.frames += 1
+            if slot.retry_count:
+                slot.retry_count = 0
         except OSError as exc:
             log.warning("write(%s) failed: %s", slot.dev_path, exc)
         finally:
             buf.unmap(mapinfo)
         return self.Gst.FlowReturn.OK
 
-    def _on_bus_message(self, _bus, msg, slot: CameraSlot) -> None:
+    def _on_bus_message(self, _bus, msg, slot: CameraSlot, pipeline=None) -> None:
+        if pipeline is not None and slot.pipeline is not pipeline:
+            return
+        if slot.pipeline is None:
+            return
         mtype = msg.type
         if mtype == self.Gst.MessageType.ERROR:
             err, debug = msg.parse_error()
             log.error("GStreamer error on %s: %s (%s)", slot.name, err, debug)
-            self._stop_stream(slot)
+            self._stop_stream(slot, failed=True, wake_others=True)
         elif mtype == self.Gst.MessageType.EOS:
             log.warning("GStreamer EOS on %s", slot.name)
-            self._stop_stream(slot)
+            self._stop_stream(slot, failed=True, wake_others=True)
 
     def _start_stream(self, slot: CameraSlot) -> None:
+        if self._other_active_slot(slot) is not None:
+            slot.waiting = True
+            return
+
         loc = "front" if slot.name == "front" else "back"
-        node_name = find_pipewire_camera_node(slot.sensor_substr, loc)
+        node_name = self._find_camera_node(slot.sensor_substr, loc)
         if not node_name:
             log.error("No PipeWire libcamera node found for %s (%s)", slot.name, slot.sensor_substr)
+            self._schedule_retry(slot, increment=True)
             return
         self.current_transform = self._query_display_transform()
         flip = slot_flip_method(slot.name, self.current_transform)
@@ -479,6 +708,7 @@ class CameraBridge:
             pipeline = self.Gst.parse_launch(desc)
         except Exception as exc:
             log.error("Failed to build pipeline for %s: %s", slot.name, exc)
+            self._schedule_retry(slot, increment=True)
             return
 
         flip_elem = pipeline.get_by_name("flip")
@@ -486,25 +716,33 @@ class CameraBridge:
         sink.connect("new-sample", self._on_new_sample, slot)
         bus = pipeline.get_bus()
         bus.add_signal_watch()
-        bus.connect("message", self._on_bus_message, slot)
+        bus.connect("message", self._on_bus_message, slot, pipeline)
 
         slot.pipeline = pipeline
         slot.flip_elem = flip_elem
         slot.frames = 0
-        slot.active_since = time.monotonic()
+        slot.active_since = self._monotonic()
         ret = pipeline.set_state(self.Gst.State.PLAYING)
-        if ret == self.Gst.StateChangeReturn.FAILURE:
+        if ret == self.Gst.StateChangeReturn.FAILURE and slot.pipeline is pipeline:
             log.error("Pipeline failed to enter PLAYING for %s", slot.name)
-            self._stop_stream(slot)
+            self._stop_stream(slot, failed=True, wake_others=True)
 
-    def _stop_stream(self, slot: CameraSlot) -> None:
+    def _stop_stream(
+        self,
+        slot: CameraSlot,
+        *,
+        failed: bool = False,
+        wake_others: bool = True,
+    ) -> None:
         if slot.pipeline is None:
             return
-        elapsed = time.monotonic() - slot.active_since
+        had_frames = slot.frames > 0
+        elapsed = self._monotonic() - slot.active_since
         log.info("Stopping %s bridge after %.1fs (%d frames)", slot.name, elapsed, slot.frames)
         pipeline = slot.pipeline
         slot.pipeline = None
         slot.flip_elem = None
+        self._cancel_stop_timer(slot)
         try:
             bus = pipeline.get_bus()
             if bus is not None:
@@ -513,18 +751,31 @@ class CameraBridge:
         except Exception as exc:
             log.warning("Error stopping pipeline for %s: %s", slot.name, exc)
 
+        if self.stopping:
+            return
+
+        if failed:
+            if had_frames:
+                slot.retry_count = 0
+            self._schedule_retry(slot, increment=True)
+
+        if wake_others:
+            self._wake_waiting_slots(
+                exclude=slot,
+                reset_backoff=(not failed or had_frames),
+            )
+
     def shutdown(self) -> None:
         if self.stopping:
             return
         self.stopping = True
         for slot in self.slots:
-            if slot.start_timer_id:
-                self.GLib.source_remove(slot.start_timer_id)
-                slot.start_timer_id = 0
-            if slot.stop_timer_id:
-                self.GLib.source_remove(slot.stop_timer_id)
-                slot.stop_timer_id = 0
-            self._stop_stream(slot)
+            self._cancel_start_timer(slot)
+            self._cancel_stop_timer(slot)
+            self._cancel_retry_timer(slot)
+            slot.waiting = False
+            slot.retry_count = 0
+            self._stop_stream(slot, failed=False, wake_others=False)
             if slot.fd is not None:
                 try:
                     os.close(slot.fd)
@@ -542,7 +793,7 @@ class CameraBridge:
                 self.session_bus.signal_unsubscribe(self.dbus_sub_id)
             except Exception:
                 pass
-        if self.loop.is_running():
+        if self.loop is not None and self.loop.is_running():
             self.loop.quit()
 
     def run(self) -> int:
@@ -567,6 +818,9 @@ class CameraBridge:
             log.warning("Session D-Bus DisplayConfig unavailable: %s", exc)
 
         self._setup_inotify()
+        for slot in self.slots:
+            if slot.fd is not None:
+                self._evaluate_slot(slot)
         self.GLib.timeout_add(SAFETY_POLL_MS, self._safety_poll_cb)
 
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -586,6 +840,535 @@ class CameraBridge:
         self.loop.run()
         self.shutdown()
         return 0
+
+
+class _FakeGLib:
+    """Deterministic virtual-clock GLib timer scheduler for offline self-tests."""
+
+    def __init__(self) -> None:
+        self.now_ms = 0
+        self._next_id = 1
+        self._seq = 0
+        self._timers: Dict[int, list] = {}
+
+    def monotonic(self) -> float:
+        return self.now_ms / 1000.0
+
+    def timeout_add(self, interval_ms: int, callback, *args) -> int:
+        tid = self._next_id
+        self._next_id += 1
+        self._seq += 1
+        self._timers[tid] = [self.now_ms + interval_ms, self._seq, interval_ms, callback, args]
+        return tid
+
+    def source_remove(self, tid: int) -> bool:
+        return self._timers.pop(tid, None) is not None
+
+    def advance(self, delta_ms: int) -> None:
+        target = self.now_ms + delta_ms
+        while True:
+            due = [
+                (entry[0], entry[1], tid)
+                for tid, entry in self._timers.items()
+                if entry[0] <= target
+            ]
+            if not due:
+                break
+            due.sort()
+            due_ms, _seq, tid = due[0]
+            entry = self._timers.pop(tid, None)
+            if entry is None:
+                continue
+            self.now_ms = due_ms
+            _due_ms, _s, interval_ms, cb, args = entry
+            keep = cb(*args)
+            if keep:
+                self._seq += 1
+                self._timers[tid] = [self.now_ms + interval_ms, self._seq, interval_ms, cb, args]
+        self.now_ms = target
+
+
+class _FakeMapInfo:
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+
+
+class _FakeBuffer:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self.unmapped = False
+
+    def map(self, _flags):
+        return True, _FakeMapInfo(self._data)
+
+    def unmap(self, _info) -> None:
+        self.unmapped = True
+
+
+class _FakeSample:
+    def __init__(self, data: bytes) -> None:
+        self._buf = _FakeBuffer(data)
+
+    def get_buffer(self) -> _FakeBuffer:
+        return self._buf
+
+
+class _FakeFlip:
+    def __init__(self, method: str) -> None:
+        self.method = method
+
+    def set_property(self, name: str, value) -> None:
+        if name == "method":
+            self.method = value
+
+
+class _FakeSink:
+    def __init__(self) -> None:
+        self._handlers = []
+        self._pending_sample: Optional[_FakeSample] = None
+
+    def connect(self, sig: str, cb, *args) -> None:
+        if sig == "new-sample":
+            self._handlers.append((cb, args))
+
+    def emit(self, sig: str):
+        if sig == "pull-sample":
+            sample = self._pending_sample
+            self._pending_sample = None
+            return sample
+        return None
+
+    def push_frame(self, data: bytes = b"\x00\x80") -> None:
+        self._pending_sample = _FakeSample(data)
+        for cb, args in list(self._handlers):
+            cb(self, *args)
+
+
+class _FakeBusMsg:
+    def __init__(self, mtype: int, err: str = "", debug: str = "") -> None:
+        self.type = mtype
+        self._err = err
+        self._debug = debug
+
+    def parse_error(self):
+        return self._err, self._debug
+
+
+class _FakeBus:
+    def __init__(self) -> None:
+        self.watching = False
+        self._handlers = []
+
+    def add_signal_watch(self) -> None:
+        self.watching = True
+
+    def remove_signal_watch(self) -> None:
+        self.watching = False
+
+    def connect(self, sig: str, cb, *args) -> None:
+        if sig == "message":
+            self._handlers.append((cb, args))
+
+    def emit(self, msg: _FakeBusMsg) -> None:
+        if not self.watching:
+            return
+        for cb, args in list(self._handlers):
+            cb(self, msg, *args)
+
+
+class _FakePipeline:
+    def __init__(self, gst: "_FakeGst", desc: str) -> None:
+        self.gst = gst
+        self.desc = desc
+        self.state = gst.State.NULL
+        method = "none"
+        for tok in desc.split():
+            if tok.startswith("method="):
+                method = tok.split("=", 1)[1]
+                break
+        self.flip = _FakeFlip(method)
+        self.sink = _FakeSink()
+        self.bus = _FakeBus()
+
+    def get_by_name(self, name: str):
+        if name == "flip":
+            return self.flip
+        if name == "sink":
+            return self.sink
+        return None
+
+    def get_bus(self) -> _FakeBus:
+        return self.bus
+
+    def set_state(self, state: int) -> int:
+        self.state = state
+        if state == self.gst.State.PLAYING:
+            outcome = self.gst.next_outcome(self.desc)
+            self.gst.launch_log.append((self.gst.glib.now_ms, self.desc, outcome))
+            if outcome == "failure":
+                return self.gst.StateChangeReturn.FAILURE
+            self.gst.active.append(self)
+            if len(self.gst.active) > self.gst.max_concurrent_active:
+                self.gst.max_concurrent_active = len(self.gst.active)
+            if outcome == "async_error":
+                self.gst.glib.timeout_add(
+                    20,
+                    lambda p=self: (
+                        p.bus.emit(_FakeBusMsg(self.gst.MessageType.ERROR, "EBUSY", "msm_csiphy4 -> msm_csid0")),
+                        False,
+                    )[1],
+                )
+                return self.gst.StateChangeReturn.ASYNC
+            return self.gst.StateChangeReturn.SUCCESS
+        if state == self.gst.State.NULL:
+            if self in self.gst.active:
+                self.gst.active.remove(self)
+            return self.gst.StateChangeReturn.SUCCESS
+        return self.gst.StateChangeReturn.SUCCESS
+
+
+class _FakeGst:
+    class State:
+        NULL = 0
+        PLAYING = 4
+
+    class StateChangeReturn:
+        FAILURE = 0
+        SUCCESS = 1
+        ASYNC = 2
+
+    class MessageType:
+        EOS = 1
+        ERROR = 2
+
+    class FlowReturn:
+        OK = 0
+
+    class MapFlags:
+        READ = 1
+
+    def __init__(self, glib: _FakeGLib) -> None:
+        self.glib = glib
+        self.active: list = []
+        self.max_concurrent_active = 0
+        self.launch_log: list = []
+        self.scripted_outcomes: list = []
+        self.default_outcome = "ok"
+
+    def next_outcome(self, _desc: str) -> str:
+        if self.scripted_outcomes:
+            return self.scripted_outcomes.pop(0)
+        return self.default_outcome
+
+    def parse_launch(self, desc: str) -> _FakePipeline:
+        return _FakePipeline(self, desc)
+
+
+def _make_test_bridge(openers: Dict[str, int], node_finder=None):
+    glib = _FakeGLib()
+    gst = _FakeGst(glib)
+    counter_calls = {"n": 0}
+
+    def count_fn(dev_path: str) -> int:
+        counter_calls["n"] += 1
+        return openers.get(dev_path, 0)
+
+    def default_finder(sensor_substr: str, _loc: str = "") -> Optional[str]:
+        return f"libcamera_input.{sensor_substr}"
+
+    bridge = CameraBridge(
+        glib=glib,
+        gst=gst,
+        gio=None,
+        opener_counter=count_fn,
+        node_finder=node_finder or default_finder,
+        clock=glib.monotonic,
+        load_gi=False,
+    )
+    # Give each slot a writable /dev/null fd so _on_new_sample and shutdown() stay real and safe.
+    for slot in bridge.slots:
+        slot.fd = os.open(os.devnull, os.O_WRONLY)
+    return bridge, glib, gst, counter_calls
+
+
+def _test_overlapping_open_handoff() -> None:
+    """Issue #1 repro: front open 0.8s -> rear opens -> front closes 0.4s later -> rear starts."""
+    openers = {"/dev/video20": 0, "/dev/video21": 0}
+    bridge, glib, gst, _ = _make_test_bridge(openers)
+    front, rear = bridge.slots
+    try:
+        # t=0: front opens
+        openers["/dev/video20"] = 1
+        bridge._evaluate_slot(front)
+        glib.advance(START_DEBOUNCE_MS)
+        assert front.pipeline is not None and rear.pipeline is None
+        assert len(gst.launch_log) == 1
+
+        # t=800ms: rear opens while front is still open
+        glib.advance(800 - START_DEBOUNCE_MS)
+        openers["/dev/video21"] = 1
+        bridge._evaluate_slot(rear)
+
+        # Advance 400ms: rear must stay deferred (no concurrent pipeline / no EBUSY)
+        glib.advance(400)
+        assert front.pipeline is not None
+        assert rear.pipeline is None
+        assert rear.waiting is True
+        assert len(gst.launch_log) == 1
+        assert gst.max_concurrent_active == 1
+
+        # t=1200ms: front closes (NO new IN_OPEN event on rear)
+        openers["/dev/video20"] = 0
+        bridge._evaluate_slot(front)
+        # Fast handoff stops front immediately without waiting STOP_GRACE_MS
+        assert front.pipeline is None
+        assert front.stop_timer_id == 0
+        assert rear.start_timer_id != 0
+
+        # After START_DEBOUNCE_MS settle window, rear starts automatically
+        glib.advance(START_DEBOUNCE_MS)
+        assert rear.pipeline is not None
+        assert front.pipeline is None
+        assert "ov13b10" in rear.pipeline.desc
+        assert gst.max_concurrent_active == 1
+        assert len(gst.launch_log) == 2
+
+        # Rear closes -> waits STOP_GRACE_MS -> powers off cleanly
+        openers["/dev/video21"] = 0
+        bridge._evaluate_slot(rear)
+        glib.advance(STOP_GRACE_MS - 1)
+        assert rear.pipeline is not None
+        glib.advance(1)
+        assert rear.pipeline is None
+        assert not front.waiting and not rear.waiting
+    finally:
+        bridge.shutdown()
+
+
+def _test_fast_handoff_from_stop_grace() -> None:
+    """Fast handoff when front is active only because of STOP_GRACE_MS."""
+    openers = {"/dev/video20": 1, "/dev/video21": 0}
+    bridge, glib, gst, _ = _make_test_bridge(openers)
+    front, rear = bridge.slots
+    try:
+        bridge._evaluate_slot(front)
+        glib.advance(START_DEBOUNCE_MS)
+        assert front.pipeline is not None
+
+        # Front closes -> enters STOP_GRACE_MS (1500ms)
+        openers["/dev/video20"] = 0
+        bridge._evaluate_slot(front)
+        assert front.pipeline is not None and front.stop_timer_id != 0
+
+        # 100ms later (well inside STOP_GRACE_MS), rear opens
+        glib.advance(100)
+        openers["/dev/video21"] = 1
+        bridge._evaluate_slot(rear)
+        assert front.pipeline is None
+        assert front.stop_timer_id == 0
+        assert rear.start_timer_id != 0
+
+        # Rear starts in START_DEBOUNCE_MS instead of waiting STOP_GRACE_MS
+        glib.advance(START_DEBOUNCE_MS)
+        assert rear.pipeline is not None
+        assert front.pipeline is None
+        assert gst.max_concurrent_active == 1
+    finally:
+        bridge.shutdown()
+
+
+def _test_transient_failure_retry_and_backoff() -> None:
+    """Recover from sync FAILURE, async GStreamer ERROR, missing node, EOS, with bounded backoff."""
+    openers = {"/dev/video20": 0, "/dev/video21": 1}
+    bridge, glib, gst, _ = _make_test_bridge(openers)
+    _front, rear = bridge.slots
+    try:
+        # 1) sync FAILURE -> 500ms -> async ERROR -> 1000ms -> async ERROR -> 2000ms -> ok
+        gst.scripted_outcomes = ["failure", "async_error", "async_error", "ok"]
+        glib.timeout_add(SAFETY_POLL_MS, bridge._safety_poll_cb)
+        bridge._evaluate_slot(rear)
+
+        glib.advance(START_DEBOUNCE_MS)
+        assert rear.pipeline is None
+        assert rear.retry_count == 1
+        assert rear.retry_timer_id != 0
+        assert len(gst.launch_log) == 1
+
+        # Calling safety poll during backoff must not bypass backoff timer
+        bridge._safety_poll_cb()
+        assert len(gst.launch_log) == 1
+
+        glib.advance(RETRY_BASE_MS - 1)
+        assert len(gst.launch_log) == 1
+        glib.advance(1)  # fires attempt #2 -> async_error at +20ms
+        assert len(gst.launch_log) == 2
+        glib.advance(20)
+        assert rear.pipeline is None
+        assert rear.retry_count == 2
+
+        glib.advance(compute_retry_delay_ms(2) - 1)
+        assert len(gst.launch_log) == 2
+        glib.advance(1)  # fires attempt #3 -> async_error at +20ms
+        assert len(gst.launch_log) == 3
+        glib.advance(20)
+        assert rear.pipeline is None
+        assert rear.retry_count == 3
+
+        glib.advance(compute_retry_delay_ms(3))  # fires attempt #4 -> ok
+        assert rear.pipeline is not None
+        assert len(gst.launch_log) == 4
+
+        # First delivered frame resets retry_count back to 0
+        rear.pipeline.sink.push_frame(b"\x00\x80" * 4)
+        assert rear.frames == 1
+        assert rear.retry_count == 0
+
+        # 2) Runtime EOS after real frames retries at fresh RETRY_BASE_MS (500ms)
+        rear.pipeline.bus.emit(_FakeBusMsg(gst.MessageType.EOS))
+        assert rear.pipeline is None
+        assert rear.retry_count == 1
+        glib.advance(RETRY_BASE_MS)
+        assert rear.pipeline is not None
+        assert len(gst.launch_log) == 5
+
+        # Deliver a frame on the recovered stream so retry_count resets to 0
+        rear.pipeline.sink.push_frame(b"\x00\x80" * 4)
+        assert rear.frames == 1
+        assert rear.retry_count == 0
+
+        # 3) Persistent block escalates and caps at RETRY_MAX_MS, then clears on close
+        gst.default_outcome = "failure"
+        rear.pipeline.bus.emit(_FakeBusMsg(gst.MessageType.ERROR, "EBUSY", "external app"))
+        assert rear.pipeline is None
+        assert rear.retry_count == 1
+        expected_delays = [500, 1000, 2000, 4000, 8000, 8000]
+        for idx, expected_ms in enumerate(expected_delays, start=1):
+            before = len(gst.launch_log)
+            glib.advance(expected_ms - 1)
+            assert len(gst.launch_log) == before, f"retried early on step {idx}"
+            glib.advance(1)
+            assert len(gst.launch_log) == before + 1, f"missed retry on step {idx}"
+            assert rear.pipeline is None
+            assert rear.retry_count == idx + 1
+
+        # Closing /dev/video21 cancels retries and resets backoff completely
+        openers["/dev/video21"] = 0
+        bridge._evaluate_slot(rear)
+        assert rear.retry_count == 0
+        assert rear.retry_timer_id == 0
+        assert rear.waiting is False
+        launches_at_close = len(gst.launch_log)
+        glib.advance(60000)
+        assert len(gst.launch_log) == launches_at_close
+
+        # 4) Backoff also resets when another slot cleanly releases hardware
+        gst.default_outcome = "ok"
+        gst.scripted_outcomes = ["failure", "failure", "ok", "ok"]
+        openers["/dev/video21"] = 1
+        bridge._evaluate_slot(rear)
+        glib.advance(START_DEBOUNCE_MS)  # rear failure #1 -> 500ms
+        glib.advance(RETRY_BASE_MS)      # rear failure #2 -> 1000ms (retry_count == 2)
+        assert rear.pipeline is None and rear.retry_count == 2
+
+        # Front opens and acquires camera while rear is in 1000ms backoff
+        openers["/dev/video20"] = 1
+        bridge._evaluate_slot(front := bridge.slots[0])
+        glib.advance(START_DEBOUNCE_MS)
+        assert front.pipeline is not None
+        # Front closes -> fast handoff stops front, resets rear backoff, starts rear in 150ms
+        openers["/dev/video20"] = 0
+        bridge._evaluate_slot(front)
+        assert front.pipeline is None
+        assert rear.retry_count == 0
+        assert rear.start_timer_id != 0
+        glib.advance(START_DEBOUNCE_MS)
+        assert rear.pipeline is not None
+        assert gst.max_concurrent_active == 1
+    finally:
+        bridge.shutdown()
+
+
+def _test_missing_node_and_dual_external_block() -> None:
+    """Missing PipeWire node retries cleanly; two blocked slots do not ping-pong."""
+    openers = {"/dev/video20": 0, "/dev/video21": 1}
+    calls = {"n": 0}
+
+    def flaky_finder(sensor_substr: str, _loc: str = "") -> Optional[str]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None
+        return f"libcamera_input.{sensor_substr}"
+
+    bridge, glib, gst, _ = _make_test_bridge(openers, node_finder=flaky_finder)
+    front, rear = bridge.slots
+    try:
+        bridge._evaluate_slot(rear)
+        glib.advance(START_DEBOUNCE_MS)
+        assert rear.pipeline is None
+        assert rear.retry_count == 1
+        glib.advance(RETRY_BASE_MS)
+        assert rear.pipeline is not None
+    finally:
+        bridge.shutdown()
+
+    # Dual external block (both slots open while GNOME Snapshot holds CSIPHY):
+    # neither slot resets the other's backoff.
+    openers2 = {"/dev/video20": 1, "/dev/video21": 1}
+    bridge2, glib2, gst2, _ = _make_test_bridge(openers2)
+    f2, r2 = bridge2.slots
+    try:
+        gst2.default_outcome = "failure"
+        bridge2._evaluate_slot(f2)
+        bridge2._evaluate_slot(r2)
+        glib2.advance(20000)
+        # With 500+1000+2000+4000+8000+8000 backoff per slot over 20s, <= 12 launches total
+        assert len(gst2.launch_log) <= 12, f"unexpected tight retry loop: {len(gst2.launch_log)}"
+        assert gst2.max_concurrent_active == 0
+    finally:
+        bridge2.shutdown()
+
+
+def _test_idle_power_off_grace_reopen_and_rotation() -> None:
+    """Same-camera reopen keeps pipeline warm; rotation updates flip; idle does 0 /proc polls."""
+    openers = {"/dev/video20": 1, "/dev/video21": 0}
+    bridge, glib, _gst, counter_calls = _make_test_bridge(openers)
+    front, _rear = bridge.slots
+    try:
+        bridge._evaluate_slot(front)
+        glib.advance(START_DEBOUNCE_MS)
+        orig_pipeline = front.pipeline
+        assert orig_pipeline is not None
+        assert orig_pipeline.flip.method == "rotate-180"
+
+        # Rotation transform 0 -> 1 updates active front flip element to clockwise
+        bridge._query_display_transform = lambda: 1
+        bridge._on_monitors_changed()
+        assert orig_pipeline.flip.method == "clockwise"
+
+        # Brief close + reopen within STOP_GRACE_MS keeps the same pipeline alive
+        openers["/dev/video20"] = 0
+        bridge._evaluate_slot(front)
+        glib.advance(STOP_GRACE_MS // 2)
+        openers["/dev/video20"] = 1
+        bridge._evaluate_slot(front)
+        assert front.pipeline is orig_pipeline
+        assert front.stop_timer_id == 0
+
+        # Final close -> idle power-off after STOP_GRACE_MS
+        openers["/dev/video20"] = 0
+        bridge._evaluate_slot(front)
+        glib.advance(STOP_GRACE_MS)
+        assert front.pipeline is None
+        assert not front.waiting
+
+        # Idle _safety_poll_cb does zero /proc scans
+        before = counter_calls["n"]
+        bridge._safety_poll_cb()
+        assert counter_calls["n"] == before
+    finally:
+        bridge.shutdown()
+        assert bridge.stopping is True
+        assert front.fd is None
 
 
 def run_self_test() -> int:
@@ -609,6 +1392,7 @@ def run_self_test() -> int:
     assert accel_to_flip_method("left-up") == "clockwise"
     assert accel_to_flip_method("right-up") == "counterclockwise"
     assert accel_to_flip_method("bottom-up") == "rotate-180"
+    assert [compute_retry_delay_ms(i) for i in range(1, 7)] == [500, 1000, 2000, 4000, 8000, 8000]
     fmt = build_v4l2_format_buf(1280, 720)
     assert len(fmt) == 208
     w, h, pix = struct.unpack_from("<III", fmt, 8)
@@ -625,6 +1409,11 @@ def run_self_test() -> int:
     assert match_pipewire_camera_node(sample_dump, "ov8856", "front") == "libcamera_input._base_soc_0_cci_ac50000_i2c-bus_1_camera_10"
     desc = build_gst_pipeline_desc("node_x", "clockwise", 1280, 720)
     assert 'target-object="node_x"' in desc and "add-borders=true" in desc and "format=YUY2" in desc
+    _test_overlapping_open_handoff()
+    _test_fast_handoff_from_stop_grace()
+    _test_transient_failure_retry_and_backoff()
+    _test_missing_node_and_dual_external_block()
+    _test_idle_power_off_grace_reopen_and_rotation()
     print("elish-camera-bridge self-test passed")
     return 0
 
@@ -636,7 +1425,7 @@ def main() -> int:
     args = parser.parse_args()
 
     logging.basicConfig(
-        level=logging.DEBUG if args.debug else logging.INFO,
+        level=logging.DEBUG if args.debug else (logging.CRITICAL + 1 if args.self_test else logging.INFO),
         format="%(levelname)s %(name)s: %(message)s",
     )
     if args.self_test:

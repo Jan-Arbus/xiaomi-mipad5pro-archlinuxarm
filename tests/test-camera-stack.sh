@@ -89,6 +89,14 @@ if python3 "$REPO/packages/local/elish-camera-bridge/elish-camera-bridge" --self
 else
     bad "elish-camera-bridge --self-test failed"
 fi
+assert_contains "bridge serializes active camera slots (B-226)" "_other_active_slot" \
+    "$REPO/packages/local/elish-camera-bridge/elish-camera-bridge"
+assert_contains "bridge supports fast handoff and wake on stop (B-226)" "_wake_waiting_slots" \
+    "$REPO/packages/local/elish-camera-bridge/elish-camera-bridge"
+assert_contains "bridge retries transient failures with capped backoff (B-226)" "compute_retry_delay_ms" \
+    "$REPO/packages/local/elish-camera-bridge/elish-camera-bridge"
+assert_contains "bridge self-test covers overlapping-open repro (B-226)" "_test_overlapping_open_handoff" \
+    "$REPO/packages/local/elish-camera-bridge/elish-camera-bridge"
 assert_contains "bridge PKGBUILD name" "pkgname=elish-camera-bridge" \
     "$REPO/packages/local/elish-camera-bridge/PKGBUILD"
 assert_contains "bridge unit ExecStart" "ExecStart=/usr/local/bin/elish-camera-bridge" \
