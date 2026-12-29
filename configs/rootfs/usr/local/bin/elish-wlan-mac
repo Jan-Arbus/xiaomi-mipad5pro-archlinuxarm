@@ -13,6 +13,7 @@
 # left wlp1s0 with a zero MAC, which made NetworkManager ignore the device
 # entirely until the next reboot (no Wi-Fi toggle in GNOME).
 # See bug.md B-033.
+#!/bin/sh
 set -u
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
@@ -21,11 +22,11 @@ log() { printf 'elish-wlan-mac: %s\n' "$*"; }
 
 MAC=$(/usr/local/bin/elish-mac-address wlan 2>/dev/null)
 [ -n "${MAC}" ] || { log "cannot derive a MAC address"; exit 1; }
+WANT=$(printf '%s' "$MAC" | tr 'A-F' 'a-f')
 
-# 动态写入 /run（内存目录，不硬编码进磁盘）
-mkdir -p /run/NetworkManager/conf.d
-nm_conf="/run/NetworkManager/conf.d/50-elish-wlan-mac.conf"
-new_conf=$(printf '[connection]\nwifi.cloned-mac-address=%s\n' "$MAC")
+# 动态同步到 NetworkManager 配置（仅当地址与当前配置不同才重写）
+nm_conf="/etc/NetworkManager/conf.d/zz-25-elish-mac-random.conf"
+new_conf=$(printf '[connection]\nwifi.cloned-mac-address=%s\n\n[device]\nwifi.scan-rand-mac-address=yes\n' "$MAC")
 if [ ! -f "$nm_conf" ] || [ "$(cat "$nm_conf" 2>/dev/null)" != "$new_conf" ]; then
         printf '%s\n' "$new_conf" > "$nm_conf"
         if systemctl is-active --quiet NetworkManager.service 2>/dev/null; then
@@ -40,14 +41,22 @@ while [ "$i" -lt 300 ] && [ ! -e /sys/class/net/wlp1s0 ]; do
 done
 [ -e /sys/class/net/wlp1s0 ] || { log "wlp1s0 never appeared"; exit 1; }
 
-cur=$(cat /sys/class/net/wlp1s0/address 2>/dev/null)
+cur=$(cat /sys/class/net/wlp1s0/address 2>/dev/null | tr 'A-F' 'a-f')
 case "$cur" in
         00:00:00:00:00:00|00:03:7f:*|"")
+                ip link set dev wlp1s0 down 2>/dev/null || true
                 ip link set dev wlp1s0 address "$MAC" || exit 1
                 ip link set dev wlp1s0 up || exit 1
                 log "set $MAC"
+                if command -v nmcli >/dev/null 2>&1; then
+                        nmcli device set wlp1s0 managed yes >/dev/null 2>&1 || true
+                        nmcli device reapply wlp1s0 >/dev/null 2>&1 || true
+                fi
+                ;;
+        "$WANT")
+                log "already has $cur"
                 ;;
         *)
-                log "interface currently has $cur (NM cloned-mac-address set to $MAC)"
+                log "currently $cur (NM cloned-mac-address enforced as $MAC)"
                 ;;
 esac
