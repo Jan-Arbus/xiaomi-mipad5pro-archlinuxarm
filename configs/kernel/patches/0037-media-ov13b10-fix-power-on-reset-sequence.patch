@@ -1,0 +1,90 @@
+From: elish <elish@localhost>
+Subject: [PATCH] media: i2c: ov13b10: assert reset before power-on and retry probe
+
+On xiaomi-elish, ov13b10 shares cci0_i2c0 and vreg_l1c_1p8 (DOVDD) with
+the BL24SA64 calibration EEPROM (at24 20-0051). ov13b10_get_pm_resources()
+requested reset-gpios with GPIOD_OUT_LOW (XSHUTDN deasserted for an
+active-low reset line) and ov13b10_power_on() enabled regulators without
+asserting reset first. When probed right after at24 toggled vreg_l1c_1p8,
+the sensor occasionally failed to answer its chip-ID read with a CCI
+master 0 queue 0 timeout (-EIO), preventing qcom-camss async registration
+and leaving both rear and front cameras unavailable for the entire boot.
+
+Request the reset GPIO asserted (GPIOD_OUT_HIGH), assert reset and wait
+1-2 ms around regulator enable in ov13b10_power_on() (matching ov8856),
+and retry ov13b10_identify_module() up to 3 times with a clean power
+cycle on transient probe failures. On the final failure, keep power on
+so the existing error_power_off path maintains balanced regulator and
+clock refcounts.
+
+---
+--- a/drivers/media/i2c/ov13b10.c
++++ b/drivers/media/i2c/ov13b10.c
+@@ -1308,14 +1308,20 @@
+ 		dev_err(dev, "failed to enable imaging clock: %d", ret);
+ 		return ret;
+ 	}
++	if (ov13b10->reset) {
++		gpiod_set_value_cansleep(ov13b10->reset, 1);
++		usleep_range(1000, 2000);
++	}
+ 	ret = regulator_bulk_enable(ARRAY_SIZE(ov13b10_supply_names),
+ 				    ov13b10->supplies);
+ 	if (ret < 0) {
+ 		dev_err(dev, "failed to enable regulators\n");
++		gpiod_set_value_cansleep(ov13b10->reset, 1);
+ 		clk_disable_unprepare(ov13b10->img_clk);
+ 		return ret;
+ 	}
+ 
++	usleep_range(1000, 2000);
+ 	gpiod_set_value_cansleep(ov13b10->reset, 0);
+ 	/* 5ms to wait ready after XSHUTDN assert */
+ 	usleep_range(5000, 5500);
+@@ -1564,7 +1570,7 @@
+ 	int ret;
+ 
+ 	ov13b->reset = devm_gpiod_get_optional(ov13b->dev, "reset",
+-					       GPIOD_OUT_LOW);
++					       GPIOD_OUT_HIGH);
+ 	if (IS_ERR(ov13b->reset))
+ 		return dev_err_probe(ov13b->dev, PTR_ERR(ov13b->reset),
+ 				     "failed to get reset gpio\n");
+@@ -1697,15 +1703,29 @@
+ 
+ 	full_power = acpi_dev_state_d0(ov13b->dev);
+ 	if (full_power) {
+-		ret = ov13b10_power_on(ov13b->dev);
+-		if (ret) {
+-			dev_err(ov13b->dev, "failed to power on\n");
+-			return ret;
+-		}
++		int attempt;
++
++		for (attempt = 0; attempt < 3; attempt++) {
++			ret = ov13b10_power_on(ov13b->dev);
++			if (ret) {
++				dev_err(ov13b->dev, "failed to power on\n");
++				return ret;
++			}
++
++			/* Check module identity */
++			ret = ov13b10_identify_module(ov13b);
++			if (!ret)
++				break;
++
++			if (attempt < 2) {
++				dev_warn(ov13b->dev,
++					 "identify attempt %d failed: %d, retrying\n",
++					 attempt + 1, ret);
++				ov13b10_power_off(ov13b->dev);
++				usleep_range(5000, 10000);
++				continue;
++			}
+ 
+-		/* Check module identity */
+-		ret = ov13b10_identify_module(ov13b);
+-		if (ret) {
+ 			dev_err(ov13b->dev, "failed to find sensor: %d\n", ret);
+ 			goto error_power_off;
+ 		}

@@ -34,3 +34,4 @@
 0034-power-sc8551-cp-manager-idle-offline-polling.patch
 0035-power-sc8551-cp-manager-add-shutdown-hook.patch
 0036-input-nt36523-fix-shutdown-workqueue-uaf.patch
+0037-media-ov13b10-fix-power-on-reset-sequence.patch
