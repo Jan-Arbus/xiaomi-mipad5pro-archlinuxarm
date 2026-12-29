@@ -1,0 +1,11 @@
+#!/usr/bin/sh
+# Keep JPEG XL wallpaper/image decodes off the big cores on xiaomi-elish (bug.md B-228).
+# SM8250 cpu 0 is a Cortex-A55 little core; libjxl's ResizableRunner respects
+# sched affinity, so pinning to cpu 0 keeps decoding single-threaded at low priority.
+# Do NOT wrap with a process-lifetime wall-clock `timeout`: glycin 2.2.6 reuses
+# pooled loader processes across multiple decodes, so a wall-clock deadline kills
+# healthy pooled loaders mid-decode on 4096x4096 GNOME JXL wallpapers (CSOT test).
+# glycin's own bwrap --die-with-parent and pool reaper manage loader lifetime.
+exec /usr/bin/taskset --cpu-list 0 \
+    /usr/bin/nice -n 10 \
+    /usr/lib/glycin-loaders/2+/glycin-jxl "$@"

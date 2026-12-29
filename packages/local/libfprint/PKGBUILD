@@ -13,7 +13,7 @@ makedepends=('meson' 'ninja' 'glib2-devel' 'gobject-introspection' 'python-gobje
 provides=("libfprint=$pkgver" 'libfprint-2.so=2-64')
 _commit=430e24e538ba137b6edcfe2e1b3b8cc29c66fa6a
 _srcdir=libfprint-$_commit
-source=("libfprint-$_commit.tar.gz"
+source=("libfprint-$_commit.tar"
         '0001-udev-platform-discovery.patch'
         '0002-fpcqsee-qcbor.patch'
         '0003-fpcqsee-driver.patch'
@@ -23,7 +23,7 @@ source=("libfprint-$_commit.tar.gz"
         'fpcqsee-fprintd'
         'fpcqsee.conf'
         'device-policy.conf')
-sha256sums=('60ed43e7567bd63b2fb0d5aa0df1412540fc8859dd056aa8e2cd41ad956613cd'
+sha256sums=('047b2f4f192b5201e5cf46e929f159f6f36a5c076fc14dd659bd46a5bc2c2259'
             'd4abec6ceb42c4e97af0ed6fcbc33742d56511d9acc0165f6d2f87a444474788'
             '44137662d539e8a1b95c3eaac7461dbbbab87ac50ce111c5f5daded9f38d74e1'
             '1b2b371fd28d9977452a696c78ddf35910955445163667e0e39a0d3fee67f23b'

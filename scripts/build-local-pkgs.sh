@@ -13,6 +13,8 @@ CHROOT=${CHROOT:-$REPO_ROOT/.build/aarch64-chroot}
 OUT=${OUT:-$REPO_ROOT/.build/local-pkgs}
 # The same digest formula the cache check uses; recorded next to the packages.
 . "$REPO_ROOT/scripts/lib/local-pkg-digest.sh"
+# shellcheck source=lib/elf-arch.sh
+. "$REPO_ROOT/scripts/lib/elf-arch.sh"
 
 [ -d "$CHROOT" ] || { echo "error: missing aarch64 chroot at $CHROOT" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || { echo "error: run as root: sudo bash scripts/build-local-pkgs.sh [pkgname...]" >&2; exit 1; }
@@ -45,30 +47,56 @@ stage_base_pkg() {
 }
 
 fetch_git_archive() {
-    local repo=$1 tag=$2 want_commit=$3 prefix=$4 tarball=$5
+    local repo=$1 ref=$2 want_commit=$3 prefix=$4 tarball=$5
     [ -f "$tarball" ] && return 0
-    local tmp
-    tmp=$(mktemp -d "${TMPDIR:-/tmp}/elish-git-src.XXXXXX")
-    git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$tag" "$repo" "$tmp" \
-        || { rm -rf "$tmp"; echo "error: git clone failed for $repo ($tag)" >&2; return 1; }
-    local got_commit
-    got_commit=$(git -C "$tmp" rev-parse HEAD)
-    if [ "$got_commit" != "$want_commit" ]; then
-        rm -rf "$tmp"
-        echo "error: $repo tag $tag resolved to $got_commit, expected $want_commit" >&2
-        return 1
-    fi
-    git -C "$tmp" archive --format=tar --prefix="$prefix" HEAD -o "$tarball" \
-        || { rm -rf "$tmp"; return 1; }
-    rm -rf "$tmp"
+    (
+        set -euo pipefail
+        local tmp part attempt fetched=0 got_commit
+        tmp=$(mktemp -d "${TMPDIR:-/tmp}/elish-git-src.XXXXXX")
+        part="$tarball.part"
+        trap 'rm -rf "$tmp" "$part"' EXIT INT TERM
+
+        git init -q "$tmp"
+        git -C "$tmp" remote add origin "$repo"
+
+        for attempt in 1 2 3; do
+            if GIT_TERMINAL_PROMPT=0 git -c advice.detachedHead=false \
+                -C "$tmp" fetch --quiet --depth 1 origin "$ref"; then
+                fetched=1
+                break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+                sleep 2
+            fi
+        done
+        if [ "$fetched" -eq 0 ]; then
+            echo "warning: shallow fetch failed for $repo ($ref); falling back to full fetch" >&2
+            if ! GIT_TERMINAL_PROMPT=0 git -c advice.detachedHead=false \
+                -C "$tmp" fetch --quiet origin "$ref"; then
+                echo "error: git fetch failed for $repo ($ref)" >&2
+                exit 1
+            fi
+        fi
+
+        got_commit=$(git -C "$tmp" rev-parse 'FETCH_HEAD^{commit}')
+        if [ "$got_commit" != "$want_commit" ]; then
+            echo "error: $repo ref $ref resolved to $got_commit, expected $want_commit" >&2
+            exit 1
+        fi
+        git -C "$tmp" archive --format=tar --prefix="$prefix" "$got_commit" -o "$part"
+        mv -f -- "$part" "$tarball"
+    )
 }
 
 fetch_source() {
     local name=$1 pkgver=$2 work=$3 commit=${4:-} tarball='' url=''
     case "$name" in
         libssc)
-            tarball="$work/libssc-$pkgver.tar.gz"
-            url="https://codeberg.org/DylanVanAssche/libssc/archive/v$pkgver.tar.gz"
+            tarball="$work/libssc-$pkgver.tar"
+            fetch_git_archive \
+                "https://codeberg.org/DylanVanAssche/libssc.git" \
+                "v$pkgver" "0cf77b93b55752da34dca2dcecc06fca8665184b" \
+                "libssc/" "$tarball"
             ;;
         iio-sensor-proxy)
             tarball="$work/iio-sensor-proxy-$pkgver.tar"
@@ -82,34 +110,49 @@ fetch_source() {
             url="https://download.gnome.org/sources/libgtop/${pkgver%.*}/libgtop-$pkgver.tar.xz"
             ;;
         libcamera)
-            tarball="$work/libcamera-v$pkgver.tar.bz2"
-            if [ -f "$REPO_ROOT/.build/src/libcamera-v$pkgver.tar.bz2" ]; then
-                cp -- "$REPO_ROOT/.build/src/libcamera-v$pkgver.tar.bz2" "$tarball"
+            tarball="$work/libcamera-v$pkgver.tar"
+            if [ -f "$REPO_ROOT/.build/src/libcamera-v$pkgver.tar" ]; then
+                cp -- "$REPO_ROOT/.build/src/libcamera-v$pkgver.tar" "$tarball"
                 return 0
             fi
-            url="https://gitlab.freedesktop.org/camera/libcamera/-/archive/v$pkgver/libcamera-v$pkgver.tar.bz2"
+            fetch_git_archive \
+                "https://gitlab.freedesktop.org/camera/libcamera.git" \
+                "v$pkgver" "191e202178f02430b5942397c70d215cdd2056fa" \
+                "libcamera-v$pkgver/" "$tarball"
             ;;
         mesa-turnip-git)
             # The Mesa commit is not pkgver: read the full SHA pinned in the PKGBUILD.
             [ -n "$commit" ] || { echo "error: mesa-turnip-git needs _commit in its PKGBUILD" >&2; return 1; }
-            tarball="$work/mesa-$commit.tar.gz"
-            url="https://gitlab.freedesktop.org/mesa/mesa/-/archive/$commit/mesa-$commit.tar.gz"
+            tarball="$work/mesa-$commit.tar"
+            fetch_git_archive \
+                "https://gitlab.freedesktop.org/mesa/mesa.git" \
+                "$commit" "$commit" \
+                "mesa-$commit/" "$tarball"
             ;;
         qsee-supplicant)
-            tarball="$work/qsee-supplicant-$pkgver.tar.gz"
-            url="https://github.com/wrobelda/qsee-supplicant/archive/refs/tags/v$pkgver.tar.gz"
+            tarball="$work/qsee-supplicant-$pkgver.tar"
+            fetch_git_archive \
+                "https://github.com/wrobelda/qsee-supplicant.git" \
+                "v$pkgver" "5ea41d1b3c98edd03ad4e643b3bc72ff72cee074" \
+                "qsee-supplicant-$pkgver/" "$tarball"
             ;;
         libfprint)
             [ -n "$commit" ] || { echo "error: libfprint needs _commit in its PKGBUILD" >&2; return 1; }
-            tarball="$work/libfprint-$commit.tar.gz"
-            url="https://github.com/wrobelda/libfprint/archive/$commit.tar.gz"
+            tarball="$work/libfprint-$commit.tar"
+            fetch_git_archive \
+                "https://github.com/wrobelda/libfprint.git" \
+                "$commit" "$commit" \
+                "libfprint-$commit/" "$tarball"
             ;;
         elish-speaker-compressor|elish-speaker-dsp|elish-display-color|elish-camera-bridge|elish-camera|elish-system-tweaks)
             return 0
             ;;
         pipewire-pulse)
-            tarball="$work/pipewire-$pkgver.tar.gz"
-            url="https://gitlab.freedesktop.org/pipewire/pipewire/-/archive/$pkgver/pipewire-$pkgver.tar.gz"
+            tarball="$work/pipewire-$pkgver.tar"
+            fetch_git_archive \
+                "https://gitlab.freedesktop.org/pipewire/pipewire.git" \
+                "$pkgver" "d3069f761fe7d6e54980d55d59de22ce8cdf6bb4" \
+                "pipewire-$pkgver/" "$tarball"
             ;;
         wireplumber)
             tarball="$work/wireplumber-$pkgver.tar"
@@ -119,8 +162,12 @@ fetch_source() {
                 "wireplumber-$pkgver/" "$tarball"
             ;;
         libpulse)
-            tarball="$work/pulseaudio-$pkgver.tar.gz"
-            url="https://gitlab.freedesktop.org/pulseaudio/pulseaudio/-/archive/77d25a1e613095bdf87a1d13b65e7c330565077a/pulseaudio-77d25a1e613095bdf87a1d13b65e7c330565077a.tar.gz"
+            tarball="$work/pulseaudio-$pkgver.tar"
+            fetch_git_archive \
+                "https://gitlab.freedesktop.org/pulseaudio/pulseaudio.git" \
+                "77d25a1e613095bdf87a1d13b65e7c330565077a" \
+                "77d25a1e613095bdf87a1d13b65e7c330565077a" \
+                "pulseaudio-77d25a1e613095bdf87a1d13b65e7c330565077a/" "$tarball"
             ;;
         elish-airoha-gnss)
             # Proprietary AG3335 vendor images; pinned in PKGBUILD via _commit and
@@ -188,6 +235,10 @@ exec /usr/bin/su -s /bin/bash builder -c "cd /tmp/localpkg-$name && makepkg -f -
         case "$(basename "$f")" in
             *-debug-*.pkg.tar.*) continue ;;
         esac
+        check_pkg_aarch64_elfs "$f" || {
+            echo "error: ELF architecture check failed for $(basename "$f")" >&2
+            exit 1
+        }
         cp "$f" "$OUT/"
         built_files+=("$OUT/$(basename "$f")")
         if [ -z "$built" ]; then

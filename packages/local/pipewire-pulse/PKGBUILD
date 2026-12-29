@@ -50,7 +50,7 @@ makedepends=(
 )
 install=pipewire-pulse.install
 source=(
-    "pipewire-$pkgver.tar.gz"
+    "pipewire-$pkgver.tar"
     "0001-pulse-quadratic-volume-scale.patch"
     "0002-pulse-tunnel-keep-cubic-volume.patch"
     "pipewire-pulse-$pkgver-1-base.pkg"
@@ -59,7 +59,7 @@ noextract=(
     "pipewire-pulse-$pkgver-1-base.pkg"
 )
 sha256sums=(
-    '73dd5d5c7e67993d33de0930df5189bd5cb8883d8e3c81ab7866b1370f029eb3'
+    '6daaa5d26ffdaebcfb22f9434bd5df522dd608c54ce9011198c1615f9bd6bad0'
     '1bc3863f71773409091b7cd32bbd07545c473b0fa56ea1938181b86f45630d46'
     '470b6af7dbc2f7f233034797d724c47bfd69864f9ef3dbb9e6b52649a9cf5354'
     '1858e36178dfc04473684e4682eaefda7e2a2368eb0491b6058eee13adc52802'

@@ -1,6 +1,6 @@
 # Mesa Turnip (freedreno Vulkan) pinned to a Mesa main snapshot for elish.
-# scripts/build-local-pkgs.sh pre-downloads the archive as mesa-<sha>.tar.gz;
-# sha256sums is SKIP because a GitLab commit archive is not a release tarball.
+# scripts/build-local-pkgs.sh creates a deterministic tar archive via
+# fetch_git_archive as mesa-<sha>.tar and pins its sha256 below.
 
 pkgname=mesa-turnip-git
 _commit=42859b98440e52b55bc8e48e1d68b70a21e33fd0
@@ -18,8 +18,8 @@ makedepends=('meson' 'ninja' 'python-mako' 'python-yaml' 'python-packaging'
              'vulkan-headers' 'glslang' 'spirv-tools' 'expat' 'zlib')
 provides=('vulkan-freedreno')
 conflicts=('vulkan-freedreno')
-source=("https://gitlab.freedesktop.org/mesa/mesa/-/archive/${_commit}/mesa-${_commit}.tar.gz")
-sha256sums=('SKIP')
+source=("mesa-${_commit}.tar")
+sha256sums=('1a40a702806a7f849f17c346bdfd24a64d5efbce10e9e45d8b0a7244b1fd7b94')
 _srcdir="mesa-${_commit}"
 
 build() {

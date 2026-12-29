@@ -47,7 +47,7 @@ makedepends=(
 )
 _upstream_dir=pulseaudio-77d25a1e613095bdf87a1d13b65e7c330565077a
 source=(
-    "pulseaudio-$pkgver.tar.gz"
+    "pulseaudio-$pkgver.tar"
     "0001-client-quadratic-volume-scale.patch"
     "libpulse-$pkgver-2-base.pkg"
 )
@@ -55,7 +55,7 @@ noextract=(
     "libpulse-$pkgver-2-base.pkg"
 )
 sha256sums=(
-    '271397ca5521994de7c8675df086d2308ae2e2dac484dc081cdeac2502b965c8'
+    '0784b8c4d97e3a927a7c6e3762c61fefe1d6beba6c56e28be0b1b5ad2d3c529e'
     '29f9301e7438bc7338fd42709a40bb35ef5a76e4fbf3dd74cde90466663a579a'
     'd34d1ca06993e97d39ed5ea14ce796a4026b4674dd6cafa2827111fc1b93fb97'
 )

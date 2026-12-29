@@ -12,7 +12,7 @@ makedepends=('intltool')
 source=("https://download.gnome.org/sources/$pkgname/${pkgver%.*}/$pkgname-$pkgver.tar.xz"
         'libgtop-arm64-model-name.patch')
 sha256sums=('d3c18158549218835a00517d9c454a2de825ac7808efe84101a8b7e2a8ab6663'
-            'SKIP')
+            '791e502806bbcf085224e1fa614cd895de1b44c93acb6bb8145c714baff02507')
 
 build() {
   cd "$pkgname-$pkgver"

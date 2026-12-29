@@ -54,7 +54,7 @@ makedepends=(
     systemd-libs
 )
 source=(
-    "libcamera-v${pkgver}.tar.bz2"
+    "libcamera-v${pkgver}.tar"
     "0001-ov13b10-ov8856-sensor-helper-and-properties.patch"
     "0002-simple-softisp-lens-and-contrast-af.patch"
     "0003-softisp-awb-stability-af-and-media-links.patch"
@@ -66,7 +66,7 @@ source=(
     "82-elish-camera-hw.rules"
 )
 sha256sums=(
-    '6f35dd479dd634a1ec50852fa9716c9da81a6c07af93bbf2990f7bbd829f0dfd'
+    '7340fd2d094c64cd8197bf6b089a43c8f0152d42ab7be6652672e107a13a0305'
     '77047b7acc8420190b9d29e14598e8779b9f68664e868922b9b17267477f20e6'
     '0a0daa2e12754100e6ff1409d3b00d6430df532793f495f170475aba23404258'
     '0ed6cd93cd6d743637b725051f216cab2583662db87dd6626e0caa7e21ca6994'

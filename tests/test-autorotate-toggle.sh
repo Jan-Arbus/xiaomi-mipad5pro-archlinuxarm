@@ -319,13 +319,13 @@ d = sys.argv[1]
 txt = open(os.path.join(d, "PKGBUILD")).read()
 sources = re.findall(r"'([^']+)'", txt.split("source=(")[1].split(")")[0])
 sums = re.findall(r"'([0-9a-f]{64})'", txt.split("sha256sums=(")[1].split(")")[0])
-assert len(sources) == len(sums) == 6, (sources, len(sums))
+assert len(sources) == len(sums) == 8, (sources, len(sums))
 for name, expected in zip(sources, sums):
     actual = hashlib.sha256(open(os.path.join(d, name), "rb").read()).hexdigest()
     assert actual == expected, f"{name}: {actual} != {expected}"
 PY
 then
-    pass "elish-system-tweaks PKGBUILD sha256sums match all 6 package source files"
+    pass "elish-system-tweaks PKGBUILD sha256sums match all 8 package source files"
 else
     bad "elish-system-tweaks PKGBUILD sha256sums mismatch"
 fi

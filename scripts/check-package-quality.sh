@@ -38,6 +38,8 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=lib/elf-arch.sh
+. "$REPO_DIR/scripts/lib/elf-arch.sh"
 ALLOWLIST="${ALLOWLIST:-$REPO_DIR/scripts/lib/namcap-allowlist.txt}"
 CHROOT="${CHROOT:-$REPO_DIR/.build/aarch64-chroot}"
 # namcap(1): -r takes a comma-separated RULELIST of rule names (see namcap -L),
@@ -134,6 +136,22 @@ for pkg in "${PKGS[@]}"; do
         fi
     done
     [ -z "$missing" ] && printf 'ok   %s: .PKGINFO pkgdesc/url/license present\n' "$label"
+done
+
+# ---------------------------------------------------------- ELF arch ----------
+for idx in "${!PKGS[@]}"; do
+    pkg="${PKGS[$idx]}"
+    label="${LABEL[$idx]}"
+    if elf_out=$(check_pkg_aarch64_elfs "$pkg" 2>&1); then
+        printf 'ok   %s: ELF architecture aarch64 verified\n' "$label"
+    else
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            printf 'FAIL %s: %s\n' "$label" "$line"
+        done <<< "$elf_out"
+        [ -n "$elf_out" ] || printf 'FAIL %s: ELF architecture check failed\n' "$label"
+        FAIL=1
+    fi
 done
 
 # ------------------------------------------------------------- namcap --------

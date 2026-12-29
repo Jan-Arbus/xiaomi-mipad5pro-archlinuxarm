@@ -94,6 +94,8 @@ REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 # time, so sourcing before they are defined is fine.
 # shellcheck source=lib/privileged-modes.sh
 . "$SCRIPT_DIR/lib/privileged-modes.sh"
+# shellcheck source=lib/elf-arch.sh
+. "$REPO_ROOT/scripts/lib/elf-arch.sh"
 CONFIG_DIR=$REPO_ROOT/configs/rootfs
 PKG_LIST=$CONFIG_DIR/packages.list
 OUT_DIR=${OUT_DIR:-$REPO_ROOT/output/$(date +%Y%m%d)/gnome-rootfs}
@@ -1936,6 +1938,11 @@ verify_rootfs_payload() {
                elish-camera-bridge elish-camera elish-system-tweaks; do
       grep -Eq "^$pkg [^ ]+ local$" "$inventory" || die "missing local package: $pkg"
     done
+    if [ -d "$TREE/usr/lib/ladspa" ]; then
+      while IFS= read -r -d '' file; do
+        assert_aarch64_elf "$file" "/${file#"$TREE"/}" || die "/${file#"$TREE"/} is not a valid aarch64 ELF"
+      done < <(find "$TREE/usr/lib/ladspa" -type f -name '*.so' -print0)
+    fi
   fi
   if [ "$KERNEL_PKG_INSTALLED" -eq 1 ]; then
     grep -Eq '^linux-elish [^ ]+ local$' "$inventory" || die "missing kernel package record"
@@ -1948,7 +1955,12 @@ verify_rootfs_payload() {
   if [ -n "$OVERLAY_DIR" ] && [ -n "$FIRMWARE_DIR" ] && [ -n "$KERNEL_PKG" ]; then
     for file in usr/bin/hexagonrpcd usr/bin/schedplace usr/local/bin/qbootctl; do
       [ -x "$TREE/$file" ] || die "missing executable /$file"
+      assert_aarch64_elf "$TREE/$file" "/$file" || die "/$file is not a valid aarch64 ELF"
     done
+    if [ -e "$TREE/usr/lib/libhexagonrpc.so.0.5" ] || [ -L "$TREE/usr/lib/libhexagonrpc.so.0.5" ]; then
+      assert_aarch64_elf "$TREE/usr/lib/libhexagonrpc.so.0.5" "/usr/lib/libhexagonrpc.so.0.5" \
+        || die "/usr/lib/libhexagonrpc.so.0.5 is not a valid aarch64 ELF"
+    fi
     [ -s "$TREE/usr/lib/systemd/system/schedplace.service" ] || die "missing schedplace.service"
   fi
   # Debug Mode overlay is cmdline-gated, but its files, modes, ownership and
@@ -2075,6 +2087,19 @@ verify_rootfs_payload() {
       [ -s "$TREE/$file" ] || die "missing /$file"
       [ "$(stat -c '%u:%g %a' -- "$TREE/$file")" = "0:0 644" ] \
         || die "/$file must be 0644 root:root (got $(stat -c '%u:%g %a' -- "$TREE/$file"))"
+    done
+    [ -x "$TREE/usr/lib/elish/elish-glycin-jxl" ] || die "missing executable /usr/lib/elish/elish-glycin-jxl"
+    [ "$(stat -c '%u:%g %a' -- "$TREE/usr/lib/elish/elish-glycin-jxl")" = "0:0 755" ] \
+      || die "/usr/lib/elish/elish-glycin-jxl must be 0755 root:root"
+    [ -s "$TREE/usr/local/share/glycin-loaders/2+/conf.d/glycin-jxl.conf" ] \
+      || die "missing /usr/local/share/glycin-loaders/2+/conf.d/glycin-jxl.conf"
+    [ "$(stat -c '%u:%g %a' -- "$TREE/usr/local/share/glycin-loaders/2+/conf.d/glycin-jxl.conf")" = "0:0 644" ] \
+      || die "/usr/local/share/glycin-loaders/2+/conf.d/glycin-jxl.conf must be 0644 root:root"
+    grep -qx 'Exec=/usr/lib/elish/elish-glycin-jxl' \
+      "$TREE/usr/local/share/glycin-loaders/2+/conf.d/glycin-jxl.conf" \
+      || die "glycin-jxl.conf missing Exec=/usr/lib/elish/elish-glycin-jxl"
+    for file in usr/bin/taskset usr/bin/nice; do
+      [ -x "$TREE/$file" ] || die "missing executable /$file (required by elish-glycin-jxl)"
     done
   fi
   if grep -Eq '^[[:space:]]*DisableSandbox' "$TREE/etc/pacman.conf"; then die "pacman sandbox disabled"; fi

@@ -3,6 +3,8 @@
 set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# shellcheck source=lib/elf-arch.sh
+. "$REPO/scripts/lib/elf-arch.sh"
 BUILD_ROOT=${BUILD_ROOT:-$REPO/.build}
 OUT=$BUILD_ROOT/device-overlay
 SCHEDPLACE_BIN=${SCHEDPLACE_BIN:-$BUILD_ROOT/schedplace/schedplace}
@@ -22,6 +24,10 @@ warn() { printf 'warning: %s\n' "$*" >&2; }
 qbootctl_found=0
 for dir in "${BIN_DIRS[@]}"; do
     if [ -x "$dir/qbootctl" ]; then
+        if [ "$(elf_arch "$dir/qbootctl")" != "aarch64" ]; then
+            echo "error: qbootctl at $dir/qbootctl is not an aarch64 ELF (got $(elf_arch "$dir/qbootctl"))" >&2
+            exit 1
+        fi
         install -D -m755 "$dir/qbootctl" "$OUT/usr/local/bin/qbootctl"
         qbootctl_found=1
         break
@@ -36,7 +42,7 @@ if [ "$qbootctl_found" -eq 0 ]; then
 fi
 
 mkdir -p "$OUT"
-if [ -x "$SCHEDPLACE_BIN" ] && LC_ALL=C file -b "$SCHEDPLACE_BIN" | grep -q 'ARM aarch64'; then
+if [ -x "$SCHEDPLACE_BIN" ] && [ "$(elf_arch "$SCHEDPLACE_BIN")" = "aarch64" ]; then
     install -D -m755 "$SCHEDPLACE_BIN" "$OUT/usr/bin/schedplace"
     if [ -f "$REPO/configs/perf/schedplace.conf" ]; then
         install -D -m644 "$REPO/configs/perf/schedplace.conf" "$OUT/etc/schedplace/schedplace.conf"
@@ -54,8 +60,8 @@ else
     rm -f -- "$OUT/usr/bin/schedplace" "$OUT/usr/lib/systemd/system/schedplace.service"
 fi
 if [ -f "$HEXAGONRPCD_DIR/hexagonrpcd" ] &&
-   LC_ALL=C file -Lb "$HEXAGONRPCD_DIR/hexagonrpcd" | grep -q 'ARM aarch64' &&
-   LC_ALL=C file -Lb "$HEXAGONRPCD_DIR/libhexagonrpc.so.0.5" | grep -q 'ARM aarch64'; then
+   [ "$(elf_arch "$HEXAGONRPCD_DIR/hexagonrpcd")" = "aarch64" ] &&
+   [ "$(elf_arch "$HEXAGONRPCD_DIR/libhexagonrpc.so.0.5")" = "aarch64" ]; then
     install -D -m755 "$HEXAGONRPCD_DIR/libhexagonrpc.so.0.5" "$OUT/usr/lib/libhexagonrpc.so.0.5"
     install -D -m755 "$HEXAGONRPCD_DIR/hexagonrpcd" "$OUT/usr/bin/hexagonrpcd"
 else
