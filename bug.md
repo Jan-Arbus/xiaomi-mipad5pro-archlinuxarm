@@ -14,11 +14,14 @@ including `0012`) passed Debug Mode, two consecutive warm reboots (B-205
 fixed) and Standard Daily Mode stress on the CSOT unit on 2026-12-18
 (B-208). The packaged-kernel boot chain (U-Boot →
 `systemd-boot` → ESP → `linux-elish`) completed on hardware for the first time on
-2026-12-12 on the CSOT unit, including the first-boot resize; that check is one
-unit, one panel and one image, and BOE remains untested. Commands and results are
-in [docs/device-verification.md](docs/device-verification.md); entries below that
-post-date the CSOT check are host-verified only and say so. Host-side bootstrap
-verification and the regression suite do not replace a device retest.
+2026-12-12 on the CSOT unit, including the first-boot resize; that check covered
+one unit, one panel and one image. A tester has since confirmed the BOE panel
+usable on hardware (2026-12-30), without implying feature-by-feature BOE
+acceptance. Commands and results are in
+[docs/device-verification.md](docs/device-verification.md); each later entry
+records whether its evidence is host, device or external tester confirmation.
+Host-side bootstrap verification and the regression suite do not replace a
+device retest.
 
 ## Status vocabulary
 
@@ -309,7 +312,9 @@ front and rear cameras deliver RAW frames; continuous capture no longer reboots)
 - Verification: `tests/test-f2fs-image.sh` (step h) passes a real image and
   rejects both a truncated file and a same-size file whose tail was never
   written, printing the same five `[Fail]` rows seen on the device. Device first
-  boot with the U-Boot/ESP chain is pending.
+  boot with the U-Boot/ESP chain is pending for this specific BOE failure/repair
+  path. The 2026-12-30 external confirmation covers basic BOE panel usability;
+  it does not prove this F2FS regression test was repeated.
 
 ### B-174 — hiss at high volume: digital gain at the +12 dB ceiling
 
@@ -1917,9 +1922,11 @@ cover fast charge, thermal cutoff/recovery, topoff/re-arm and suspend/resume.
 ### B-210 — CS35L41 speaker stack port: PUP/PDN/hibernate noise, UCM gain and volume/compressor (2026-12-20)
 
 **Status:** implemented and host-verified; local packages/files installed on the
-live CSOT unit 2026-12-20; **rebooted audio and suspend/power retest pending**
-(user test). Supersedes the B-174 `865` gain recommendation and the B-175
-keep-stock-driver advice for the new stack.
+live CSOT unit 2026-12-20; **stereo playback and microphone capture
+device-verified 2026-12-21 (B-221), with later user feedback on the increased
+volume and complete audio path**. Suspend/power and independent acoustic
+measurements remain open. Supersedes the B-174 `865` gain recommendation and
+the B-175 keep-stock-driver advice for the new stack.
 
 - Symptoms (pre-port CSOT history): intermittent `Enable(0) failed: -110`
   (`PUP_DONE`/`PDN_DONE` timeouts) and `Wake failed, re-enter hibernate: -42`;
@@ -1968,17 +1975,20 @@ keep-stock-driver advice for the new stack.
   `wireplumber 0.5.21-3`, `libpulse 17.0+r134+g77d25a1e6-5`, synced `HiFi.conf`
   and the compressor rule; hashes/modes match the repository, vmlinuz/initramfs
   rebuilt. Details and backup paths in `docs/device-verification.md`.
-- Pending device test after reboot: no `Enable(0) failed: -110` / `Wake failed,
-  re-enter hibernate: -42`; eight `Digital=800` / `Analog=20` reads; compressor
-  filter attached only to the speaker sink; 10/25/50/100 % volume and
-  `speaker-test` both channels; mic record/playback; `systemctl suspend`
-  resume and idle power draw.
+- Device follow-up: B-221 verified the clean speaker path, eight
+  `Digital=800` / `Analog=20` reads, speaker-only filter routing, both playback
+  channels and microphone capture on 2026-12-21. Users later provided feedback
+  on the increased volume and complete audio path. `systemctl suspend` resume,
+  idle power draw and independent acoustic/volume-curve measurements remain
+  open.
 
 ### B-211 — fingerprint stack absent: QSEECOM TEE, Goodix/FPC kernel, packages and boot entries (2026-12-20)
 
 **Status:** fixed — fingerprint support verified usable 2026-12-20 (FPC
 path device-verified: 37/37 enrollment + `fprintd-verify` `verify-match`; see
-B-212–B-214 and `docs/device-verification.md`).
+B-212–B-214 and `docs/device-verification.md`). A tester also confirmed the
+Goodix GF3626 path usable on hardware on 2026-12-30; no maintainer-run Goodix
+enrollment log is claimed.
 
 - Symptom: the local 7.3.8 kernel had no QSEECOM TEE stack, no Goodix GF3626
   or FPC QSEE kernel driver/bindings, no fingerprint packages or udev/PAM/polkit
@@ -2035,7 +2045,8 @@ B-212–B-214 and `docs/device-verification.md`).
   shows `left-index-finger`, enrollment completed 37/37, and
   `fprintd-verify elish` returned `verify-match`. Fingerprint support is
   verified usable; the Goodix fallback is included in the same kernel and
-  package set. Details in `docs/device-verification.md`.
+  package set, and an external tester confirmed it usable on hardware on
+  2026-12-30. Details in `docs/device-verification.md`.
 
 ### B-212 — FPC enrollment stalls at lift/capture; TA finger-lost status latched (2026-12-20)
 

@@ -176,7 +176,7 @@ elish-display-color-app                  # launch GTK4/Libadwaita GUI
 - `msm.hdr_curve = 4`, `msm.hdr_pcc = 0` (`pcc=1` live-toggled and restored); `dynamic_debug` logged `HDR tone map: curve 0 -> 4 (gc=hdr pcc=0)` on `hdr on` and `curve 4 -> 0 (gc=user pcc=0)` on `hdr off`; zero DRM/DPU/panel errors in `dmesg`.
 - Default 166% GNOME scaling (`1.6666666269302368`) applied and preserved across `elish-display-color hdr on/off` and `elish-hdr on/off`.
 - End-to-end 4K 10-bit HDR10 playback via `mpv --profile=elish-hdr`: `VO: [gpu-next] 3840x1608 yuv420p10`, `VK_FORMAT_R16G16B16A16_UNORM`, `wp_color_manager_v1 v2`, `In: bt.2020/pq | Out: bt.2020/pq`, `A-V: 0.000`.
-- Maintainer confirmed visual acceptance (**HDR accepted**). BOE panel ICC/DT/EDID are built and host-verified; BOE hardware remains untested.
+- Maintainer confirmed visual acceptance (**HDR accepted**). BOE panel ICC/DT/EDID are built and host-verified; BOE hardware was untested at this CSOT-only checkpoint. A tester later confirmed basic BOE panel usability on 2026-12-30, but that does not replace separate BOE ICC/HDR acceptance.
 
 ## Deferred (Phase B)
 

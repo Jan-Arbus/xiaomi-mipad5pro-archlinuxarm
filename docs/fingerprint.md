@@ -8,7 +8,9 @@ Fingerprint support is verified usable. The FPC path was device-verified on
 2026-12-20 with `linux-elish 7.3.8-15` and `libfprint 1.94.100-18`: a 37-stage
 enrollment completed and persisted, and `fprintd-verify elish` returned
 `verify-match`. The Goodix GF3626 path is included in the same kernel and
-package set.
+package set; a tester confirmed it usable on hardware on 2026-12-30. That
+external confirmation supplements the FPC acceptance record and does not claim
+a maintainer-run Goodix enrollment log.
 
 ## What was ported
 
@@ -202,6 +204,7 @@ If the FPC TA needs the experimental whitelist listener response, test
 - Fingerprint status: **verified usable** (FPC path device-verified
   2026-12-20 with `linux-elish 7.3.8-15` + `libfprint 1.94.100-18` -- 37/37
   enrollment saved and `fprintd-verify` `verify-match`; no temperature-model
-  disable; debug dropin removed). Both DTBs stay in the kernel package; rebuild
-  the ESP with `--fp-variant goodix` for a Goodix unit (no extra menu entries
-  are generated).
+  disable; debug dropin removed). A tester also confirmed the Goodix GF3626
+  path usable on hardware on 2026-12-30; no maintainer-run Goodix enrollment
+  log is claimed. Both DTBs stay in the kernel package; rebuild the ESP with
+  `--fp-variant goodix` for a Goodix unit (no extra menu entries are generated).

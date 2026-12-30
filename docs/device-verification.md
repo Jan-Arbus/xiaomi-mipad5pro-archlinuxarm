@@ -270,10 +270,11 @@ HFLIP/VFLIP controls), Image `90de99b2…`, package `5ecfe71c…`; deployed with
   GNOME Snapshot #364). Autofocus/VCM, calibration (B-202), depth and the
   V4L2 flash class (B-203, OPEN) are unchanged.
 
-## BOE panel applicability of the 7.3.8 / B-201 changes (reasoning, untested)
+## BOE panel applicability of the 7.3.8 / B-201 changes (historical static analysis, 2026-12-15)
 
-Static reasoning only — no BOE unit is available; the last hardware check was
-on the CSOT unit. The panel-specific split in the kernel is small: `-csot.dts`
+This section records static reasoning from 2026-12-15, before the later external
+BOE confirmation. No BOE unit was available to the maintainer at that time; the
+last hardware check was on the CSOT unit. The panel-specific split in the kernel is small: `-csot.dts`
 and `-boe.dts` differ only in the model string, the `display_panel`
 compatible (`xiaomi,elish-{csot,boe}-nt36523`) and the touchscreen
 `firmware-name` (`novatek/nt36523-{csot,boe}.bin`); everything else is in the
@@ -305,10 +306,12 @@ shared `sm8250-xiaomi-elish-common.dtsi`.
   DTSI, panel setup comes from ABL), and patch 0002 makes the SMBIOS model
   panel-neutral. No BOE-specific U-Boot change is needed for these updates.
 
-**Conclusion**: all recent code/config/artifact changes apply to the BOE variant
-(and the build produces BOE DTBs, ESP and firmware); the only unproven part is
-real BOE hardware — panel init sequence, touch firmware, brightness/colour
-behaviour and HDR tone-map appearance on a BOE panel remain untested.
+**Conclusion at that time**: all recent code/config/artifact changes applied to
+the BOE variant (and the build produced BOE DTBs, ESP and firmware), but real
+BOE hardware remained unproven. A tester later confirmed basic BOE panel
+usability on 2026-12-30 (see the external tester confirmations below); detailed
+touch firmware, brightness/colour and HDR tone-map acceptance on BOE remains a
+separate evidence question.
 
 ## Retest commands
 
@@ -1315,7 +1318,9 @@ reflash) to `linux-elish 7.3.8-23`, `linux-elish-headers 7.3.8-23`, and
   logical on `2560×1600@120`) applied persistently via `monitors.xml` and
   preserved across `elish-display-color hdr on/off` and `elish-hdr on/off`.
 - **Evidence limit:** BOE panel ICC profiles, DT, and EDID are built and
-  host-verified; BOE hardware remains untested (only a CSOT unit is available).
+  host-verified; only a CSOT unit was available for this 2026-12-23 check. A
+  tester later confirmed basic BOE panel usability on 2026-12-30, but separate
+  BOE ICC/HDR acceptance is not claimed.
 
 ## 2026-12-23 — Power optimizations (`linux-elish 7.3.8-26`, B-225)
 
@@ -1428,9 +1433,29 @@ CSOT unit (`<device-ip>`, Standard Daily Mode, GNOME 51.2 on Wayland).
   - Both boots returned with `0 loaded units listed`, `/sys/fs/pstore` empty,
     `nt36523_ts` loaded (`PID=5961`), `sc8551-cp-manager` ready, Wayland session
     active, and all system/user services `active`.
-- **Evidence limits:** CSOT unit only (BOE untested on hardware); verified in
-  Standard Daily Mode (a separate fresh-flash Debug Mode boot on `7.3.8-29` was
-  not re-run).
+- **Evidence limits:** this run covered a CSOT unit only; the later external
+  BOE confirmation is recorded separately below. The run verified Standard
+  Daily Mode (a separate fresh-flash Debug Mode boot on `7.3.8-29` was not
+  re-run).
+
+## 2026-12-30 — External tester confirmations
+
+The project received tester/user confirmations for the following paths. These
+are current usability results, not retroactive changes to the dated CSOT runs
+above, and they do not imply maintainer-captured logs where none were supplied.
+
+- **BOE panel:** a tester confirmed the BOE panel usable on hardware. This
+  supersedes the earlier project-level statement that BOE was entirely
+  untested. It does not by itself constitute feature-by-feature acceptance of
+  BOE colour/HDR, 60 Hz timing, or the first-boot F2FS path.
+- **Goodix GF3626 fingerprint:** a tester confirmed the Goodix path usable on
+  hardware. This supplements the formal FPC enrollment and `verify-match`
+  acceptance from 2026-12-20; no Goodix enrollment count or maintainer-run log
+  is claimed.
+- **Audio:** user feedback now covers the increased volume and complete audio
+  path. Together with the 2026-12-21 stereo playback/capture acceptance, this
+  supersedes the older statement that all listening tests were pending. It
+  does not replace acoustic measurements or suspend/power validation.
 
 ## Still uncovered
 
@@ -1450,7 +1475,8 @@ CSOT unit (`<device-ip>`, Standard Daily Mode, GNOME 51.2 on Wayland).
   reboots plus Debug and Daily Mode stress (B-208; see the 2026-12-18
   section). Standard Daily Mode fresh full-flash acceptance of the ThinLTO
   kernel (`linux-elish 7.3.8-29`, CI build `20261229`) passed on CSOT on
-  2026-12-29 (see the 2026-12-29 section above); BOE panel testing and a
+  2026-12-29 (see the 2026-12-29 section above). A tester confirmed basic BOE
+  panel usability on 2026-12-30; feature-by-feature BOE acceptance and a
   separate fresh-flash Debug Mode boot check on `7.3.8-29` remain uncovered.
   See `docs/camera-bringup.md` sections 7-10.
 - Full acoustic metrics (noise floor, full duplex). Charge power/temperature

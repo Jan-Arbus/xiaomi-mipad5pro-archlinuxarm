@@ -4,9 +4,12 @@ The tablet's speaker and microphone contracts are the kernel patch series,
 UCM2 and the local PipeWire/WirePlumber packages; generic desktop settings
 must not override them. The arch4elish speaker stack (kernel fixes,
 LADSPA compressor/limiter and quadratic volume mapping) was ported on
-2026-12-20; **device audio retest is pending** (see the checklist below).
-Earlier device passes (B-034/B-036/B-059/B-131/B-132/B-174/B-176) remain
-historical evidence for the older stack.
+2026-12-20. **Stereo playback and microphone capture were device-verified on
+2026-12-21 (B-221), and users have since provided feedback on the increased
+volume and complete audio path.** Independent acoustic measurements and the
+suspend/power checks remain open (see the checklist below). Earlier device
+passes (B-034/B-036/B-059/B-131/B-132/B-174/B-176) remain historical evidence
+for the older stack.
 
 | Issue | Root cause | Fix | Source of truth |
 |---|---|---|---|
@@ -70,7 +73,8 @@ The fixed UCM speaker gain was changed from the historical B-174 value
 
 The register field is the control value minus 817, shifted left 3 bits;
 `865` is an ALSA control value, not `0x361`. Do not mix the two schemes.
-The exact `0x6000` readback for 800 is pending the device retest.
+The `0x6000` readback for 800 was device-verified on all eight amps on
+2026-12-21 (B-221).
 
 Desktop volume is **software** volume: UCM uses bare `PlaybackVolume` /
 `PlaybackMixerElem` names without the amp prefix, so `amixer` cannot find
@@ -182,7 +186,9 @@ power draw during the device retest.
 
 ## Acoustic status
 
-All acoustic and volume-curve results are pending a user listening test on
-the device. Host verification (kernel build, unit tests, package metadata
-and exact binary hashes) is not a substitute for the device retest and
-does not claim measured loudness or THD.
+User listening feedback now covers the increased volume and complete audio
+path, and B-221 device-verified stereo playback and microphone capture on
+2026-12-21. Host verification (kernel build, unit tests, package metadata and
+exact binary hashes) was not substituted for those device results. The feedback
+does not claim measured loudness, THD, noise floor, full-duplex behaviour or
+suspend/power acceptance; those independent checks remain open.

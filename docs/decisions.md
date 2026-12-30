@@ -254,8 +254,8 @@ wireplumber, libpulse); lists, path maps and docs carry that set. The
 ## D-022: kernel basis 7.3.8 and HDR helper state
 
 **Status:** active (local build/package gates and CSOT 7.3.8 device checks
-verified 2026-12-15; BOE hardware and GitHub source release upload remain
-pending).
+verified 2026-12-15; a tester confirmed basic BOE panel usability on hardware
+on 2026-12-30; GitHub source release upload remains pending).
 
 **Decision.** Move `linux-elish` from `sm8250-7.3.0` to `elish-7.3.8`:
 mainline v7.3.8 + the fork `sm8250-7.3.0` device delta (cumulative
